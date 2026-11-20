@@ -944,6 +944,15 @@ const STRICT_CONTROLS: Record<string, 'active' | 'completed'> = {
 	'legacy-base64gzip': 'completed', 'optional-hooks': 'active'
 };
 
+/**
+ * The strict controls a command runs with, as Terragrunt enables them: every active one under `--strict-mode`, and
+ * otherwise those `--strict-control` names.
+ */
+function enabledStrictControls(settings: CommandSettings): string[] {
+	if (settings.switchOf('strict-mode')) return Object.keys(STRICT_CONTROLS).filter(name => STRICT_CONTROLS[name] === 'active');
+	return [...new Set(settings.valuesOf('strict-control'))];
+}
+
 /** The tips `--no-tip` can suppress. */
 const TIPS = [
 	'debugging-docs', 'inputs-read-not-tracked', 'missing-dependency-config', 'stack-filter-nested-not-generated',
@@ -2076,7 +2085,8 @@ export function readRenderSettings(argv: string[], env: NodeJS.ProcessEnv): Comm
  *   the configuration cannot be read.
  */
 async function renderConfig(argv: string[]): Promise<number> {
-	const { given, switchOf, valuesOf, entriesOf, positional } = readRenderSettings(argv, process.env);
+	const settings = readRenderSettings(argv, process.env);
+	const { given, switchOf, valuesOf, entriesOf, positional } = settings;
 	// Help and version are shown whatever value they are given, as Terragrunt shows them.
 	if (given('help')) {
 		console.log(renderUsage());
@@ -2100,13 +2110,13 @@ async function renderConfig(argv: string[]): Promise<number> {
 	if (!switchOf('no-filters-file')) queries.push(...await filterFileLines(path.resolve(workingDir, valuesOf('filters-file')[0] ?? '.terragrunt-filters')));
 	parseFilterQueries(queries);
 	const tfPath = valuesOf('tf-path')[0];
+	const strictControls = enabledStrictControls(settings);
 	const runSettings: RunSettings = {
 		source: valuesOf('source')[0] ?? '',
 		sourceMap: entriesOf('source-map'),
 		// A relative download directory is the working directory's.
 		downloadDir: path.resolve(workingDir, valuesOf('download-dir')[0] ?? '.terragrunt-cache'),
-		// Strict mode enables every strict control.
-		legacyGcsPublicPrefix: switchOf('strict-mode') || valuesOf('strict-control').includes('legacy-gcs-public-prefix'),
+		legacyGcsPublicPrefix: strictControls.includes('legacy-gcs-public-prefix'),
 		featureFlags: entriesOf('feature'),
 		authProviderCmd: valuesOf('auth-provider-cmd')[0]
 	};
@@ -2138,6 +2148,7 @@ async function renderConfig(argv: string[]): Promise<number> {
 		tfPath: tfPath !== undefined && !path.isAbsolute(tfPath) && tfPath.includes(path.sep) ? path.join(workingDir, tfPath) : tfPath,
 		skipOutputs: switchOf('no-dependency-outputs'),
 		runSettings,
+		strictControls,
 		partialRender: true
 	});
 	const config = await evaluator.evaluateRenderedConfig(realConfig, content, root, true);
@@ -2193,6 +2204,7 @@ function evaluatorFor(options: {
 	terraformCommand?: string;
 	terraformCliArgs?: string[];
 	experiments?: string[];
+	strictControls?: readonly string[];
 	tfPath?: string;
 	partialRender?: boolean;
 	skipOutputs?: boolean;
@@ -2206,6 +2218,7 @@ function evaluatorFor(options: {
 		terraformCliArgs: options.terraformCliArgs ?? [],
 		...(options.experiments ? {experiments: options.experiments} : {}),
 		...(options.runSettings ? {runSettings: options.runSettings} : {}),
+		...(options.strictControls ? {strictControls: options.strictControls} : {}),
 		// Terragrunt's warnings go to stderr, as it writes them.
 		warn: message => console.error(message),
 		workspaceTrusted: true,
@@ -2294,21 +2307,37 @@ function allowedMocks(request: DependencyRequest, terraformCommand: string): Map
 }
 
 /**
- * A dependency's outputs without reading them: the mocks the command is allowed, or none.
+ * A dependency's outputs without reading them: its mocks when it is disabled, else the mocks the command is allowed,
+ * or none.
  *
  * Terragrunt's `hcl validate` never runs `output`, so a configuration validates where its dependencies cannot be read,
  * such as a fresh checkout with no providers installed. No outputs is unresolved, which validation does not report.
  *
  * @param request the dependency the evaluator found, with its evaluated mock settings.
  * @param terraformCommand the command being checked for, which decides whether the mocks apply.
- * @returns `{ outputs: … }` from the allowed mocks, or undefined.
+ * @returns `{ outputs: … }` from the mocks, or undefined.
  */
 async function unreadDependencyOutputs(
 	request: DependencyRequest,
 	terraformCommand: string
 ): Promise<RuntimeValue<ValueType> | undefined> {
-	const mocks = allowedMocks(request, terraformCommand);
+	const mocks = request.enabled ? allowedMocks(request, terraformCommand) : request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
 	return mocks === undefined ? undefined : outputsValue(new Map(mocks));
+}
+
+/**
+ * What a dependency that reads no outputs gives, as Terragrunt's setRenderedOutputs leaves it: a disabled one its
+ * mocks, one that skips its outputs its mocks where the command may see them, which a render always may, and
+ * otherwise no outputs at all.
+ *
+ * @param request the dependency, disabled or skipping its outputs, with its evaluated mock settings.
+ * @param terraformCommand the command being run.
+ * @returns `{ outputs: … }` from the mocks, or a value without `outputs`.
+ */
+function skippedDependencyOutputs(request: DependencyRequest, terraformCommand: string): RuntimeValue<ValueType> {
+	const declared = request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
+	const shown = !request.enabled || terraformCommand === 'render' || allowedMocks(request, terraformCommand) !== undefined;
+	return shown && declared !== undefined ? outputsValue(new Map(declared)) : makeObjectValue(new Map());
 }
 
 /**
@@ -2323,7 +2352,9 @@ async function dependencyOutputs(
 	tfPath: string,
 	terraformCommand: string
 ): Promise<RuntimeValue<ValueType> | undefined> {
-	const {name, targetDir: target} = request;
+	if (!request.enabled || request.skipOutputs) return skippedDependencyOutputs(request, terraformCommand);
+	const name = request.name;
+	const target = request.target!.dir;
 	const mocks = allowedMocks(request, terraformCommand);
 	const mocksApply = mocks !== undefined;
 	const declared = request.mockOutputs?.value as Map<string, RuntimeValue<ValueType>> | undefined;
