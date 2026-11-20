@@ -49,7 +49,7 @@ import {
 	runtimeToJavaScript,
 	unwrapSensitive
 } from './functions/utils';
-import { checkDependencyDirs, decodeConfigFile, decodeDependencies, DependencyDirNotFoundError, mergeDeep, mergeShallow, terragruntConfigAsCty, throughJson, UNRESOLVED } from './terragrunt-config';
+import { checkDependencyDirs, decodeConfigFile, decodeDependencies, DependencyDirNotFoundError, mergeDeep, mergeShallow, samePlain, terragruntConfigValue, throughJson, UNRESOLVED } from './terragrunt-config';
 import type { ConfigBlock, ConfigBody, Plain, TerragruntConfig } from './terragrunt-config';
 import { rewriteLegacyGcsPublicSource, terraformSourceURL, terraformSourceWorkingDir } from './tf-source';
 import { isDefect } from './unresolved';
@@ -1696,14 +1696,16 @@ export class ConfigEvaluator {
 	 * unresolved and read as unset. What is written to a file, a `generate` block's or the backend's, may not hold a
 	 * value sops left encrypted.
 	 */
-	private configBody(result: FileResult, scope: Scope): ConfigBody {
+	private configBody(result: FileResult, scope: Scope, values?: Map<string, RuntimeValue<ValueType>[]>): ConfigBody {
 		const file = result.filePath;
 		const attribute = (field: string, node: TNode, written: boolean) => async (): Promise<Plain | typeof UNRESOLVED> => {
 			const value = await this.renderField(file, field, async () => {
 				const evaluated = await this.evalNode(node, scope);
 				return written ? computable(evaluated) : evaluated;
 			});
-			return value === undefined ? UNRESOLVED : runtimeValueToPlain(value);
+			if (value === undefined) return UNRESOLVED;
+			values?.set(field, [...(values.get(field) ?? []), value]);
+			return runtimeValueToPlain(value);
 		};
 		const block = (node: TNode, prefix: string, written: boolean): ConfigBlock => {
 			const type = String(node.value);
@@ -1752,22 +1754,23 @@ export class ConfigEvaluator {
 	 * unit's own, then its autoinclude merged over it shallowly, then each include merged under it, the last first,
 	 * by the include's strategy. The locals are the unit's own and the exclude block the unit's when it has one; the
 	 * inputs are those the evaluation merged. With `withOutputs`, each enabled dependency that does not skip its
-	 * outputs carries them. Without `withValues`, the locals and inputs are left for the caller to read.
+	 * outputs carries them. Without `withValues`, the locals and inputs are left for the caller to read. Each value a
+	 * field was evaluated to is added to `written`, by the field's path, for the types it has.
 	 */
-	private async readTerragruntConfig(result: FileResult, withOutputs: boolean, withValues = true): Promise<TerragruntConfig> {
+	private async readTerragruntConfig(result: FileResult, withOutputs: boolean, withValues = true, written?: Map<string, RuntimeValue<ValueType>[]>): Promise<TerragruntConfig> {
 		for (const [name, issue] of withValues ? result.unresolvedInputs : []) {
 			this.recordUnresolved({file: issue.file, field: `inputs.${name}`, reason: issue.reason});
 		}
 		// Terragrunt converts each file merged into the unit for the unit, in its folder.
 		const unitDir = result.scope.dir;
-		const own = await decodeConfigFile(this.configBody(result, result.scope), unitDir);
+		const own = await decodeConfigFile(this.configBody(result, result.scope, written), unitDir);
 		const autoinclude = result.scope.autoinclude;
-		if (autoinclude) mergeShallow(own, await decodeConfigFile(this.configBody(autoinclude, this.mergedScope(autoinclude, result)), unitDir));
+		if (autoinclude) mergeShallow(own, await decodeConfigFile(this.configBody(autoinclude, this.mergedScope(autoinclude, result), written), unitDir));
 		let config = own;
 		for (const name of [...result.scope.includes.keys()].reverse()) {
 			const include = result.scope.includes.get(name)!;
 			if (include.mergeStrategy === 'no_merge') continue;
-			const included = await decodeConfigFile(this.configBody(include.result, this.mergedScope(include.result, result)), unitDir);
+			const included = await decodeConfigFile(this.configBody(include.result, this.mergedScope(include.result, result), written), unitDir);
 			if (include.mergeStrategy === 'deep') mergeDeep(included, config);
 			else mergeShallow(included, config);
 			config = included;
@@ -1790,6 +1793,8 @@ export class ConfigEvaluator {
 			if (value === undefined) continue;
 			const outputs = (runtimeValueToPlain(value) as Record<string, Plain>).outputs;
 			dependency.outputs = outputs === undefined ? null : outputs;
+			const typed = (unwrapSensitive(value).value as Map<string, RuntimeValue<ValueType>>).get('outputs');
+			if (typed) written?.set(`dependency.${dependency.name}.outputs`, [typed]);
 		}
 		return config;
 	}
@@ -1805,7 +1810,11 @@ export class ConfigEvaluator {
 	 */
 	private async readConfigValue(result: FileResult): Promise<RuntimeValue<ValueType>> {
 		const placeholders = this.options.partialRender === true || this.options.readEncryptedSops === true;
-		const config = convertToRuntimeValue(terragruntConfigAsCty(await this.readTerragruntConfig(result, true, !placeholders)));
+		const written = new Map<string, RuntimeValue<ValueType>[]>();
+		const config = terragruntConfigValue(
+			await this.readTerragruntConfig(result, true, !placeholders, written),
+			(field, plain) => written.get(field)?.find(value => samePlain(runtimeValueToPlain(value), plain))
+		);
 		if (!placeholders) return config;
 		const fields = new Map(config.value as Map<string, RuntimeValue<ValueType>>);
 		const locals = await this.localsMap(result.scope);
@@ -2097,17 +2106,18 @@ export class ConfigEvaluator {
 		if (parts.length === 0) throw new Error('include reference requires a path');
 		const head = parts[0];
 		const result = include.result;
+		// Terragrunt carries an included file's locals and inputs through JSON, so they hold objects and tuples.
 		if (head === 'locals') {
 			// `include.<name>.locals` with no trailing name is the whole map.
 			if (parts.length < 2) {
-				return makeObjectValue(await this.localsMap(result.scope));
+				return throughJsonValue(makeObjectValue(await this.localsMap(result.scope)));
 			}
 			const value = await this.resolveLocal(result.scope, parts[1]);
-			return this.traverse(value, parts.slice(2));
+			return this.traverse(throughJsonValue(value), parts.slice(2));
 		}
 		if (head === 'inputs') {
 			if (!result.inputs) throw new Error(`include "${parts[1]}" has no inputs`);
-			return this.traverse(makeObjectValue(result.inputs), parts.slice(1));
+			return this.traverse(throughJsonValue(makeObjectValue(result.inputs)), parts.slice(1));
 		}
 		if (head === 'terraform') {
 			const value = await this.terraformObject(result.scope);
@@ -3422,6 +3432,15 @@ function functionArguments(name: string, args: RuntimeValue<ValueType>[]): Runti
 		return args;
 	}
 	return args.map(computable);
+}
+
+/**
+ * A value as Terragrunt carries it through JSON, as it does an included file's locals and inputs: its lists, sets and
+ * maps become tuples and objects, and its sensitivity is dropped. A value sops left encrypted stays as it was read.
+ */
+function throughJsonValue(value: RuntimeValue<ValueType>): RuntimeValue<ValueType> {
+	if (holdsEncrypted(value)) return value;
+	return partialAsCty(value);
 }
 
 /** What stands in for a value sops stored encrypted wherever a plain form of it is shown. */
