@@ -16,7 +16,7 @@ import { ConfigEvaluator, UnresolvedDependencyOutputError, runtimeValueToPlain }
 import type { DependencyRequest, RunSettings } from './Evaluator';
 import { goParseDuration, goParseInt } from './go-parse';
 import { orderedCliArgs, singleDashFlag } from './iacargs';
-import { compareStrings, convertToRuntimeValue, makeObjectValue, parseJsonDocument } from './functions/utils';
+import { compareStrings, makeObjectValue, parseJsonDocument } from './functions/utils';
 import type { RuntimeValue, ValueType } from './model';
 import type { FunctionDefinition } from './model';
 import { ambientCredentials } from './credentials';
