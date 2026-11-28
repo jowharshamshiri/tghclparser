@@ -1828,12 +1828,15 @@ function evaluatorFor(options: {
 		// so it has to reach the resolver. Without it every evaluation looked
 		// like the same command and a mock could not be scoped at all.
 		//
-		// The executable is resolved here rather than when the evaluator is
-		// built, so a configuration with no dependency to read needs neither
-		// binary installed.
-		resolveDependency: request => options.skipOutputs
-			? unreadDependencyOutputs(request, terraformCommand)
-			: dependencyOutputs(request, options.tfPath ?? tfPathForDependencies(), terraformCommand),
+		// The executable is resolved only for a dependency whose outputs are
+		// read, so a configuration with no dependency to read, or whose
+		// dependencies are disabled or skip their outputs, needs neither binary
+		// installed.
+		resolveDependency: async request => {
+			if (options.skipOutputs) return unreadDependencyOutputs(request, terraformCommand);
+			if (!request.enabled || request.skipOutputs) return skippedDependencyOutputs(request, terraformCommand);
+			return dependencyOutputs(request, options.tfPath ?? tfPathForDependencies(), terraformCommand);
+		},
 	});
 }
 
@@ -1944,14 +1947,14 @@ function skippedDependencyOutputs(request: DependencyRequest, terraformCommand: 
  * where the author allowed them for the command being run.
  *
  * The evaluator has already found the dependency block -- in the unit or a configuration merged into it -- and
- * evaluated `config_path` and the mock settings; this decides only what the outputs are.
+ * evaluated `config_path` and the mock settings; this decides only what the outputs are. The dependency is enabled
+ * and reads its outputs: {@link skippedDependencyOutputs} answers for one that does not.
  */
 async function dependencyOutputs(
 	request: DependencyRequest,
 	tfPath: string,
 	terraformCommand: string
 ): Promise<RuntimeValue<ValueType> | undefined> {
-	if (!request.enabled || request.skipOutputs) return skippedDependencyOutputs(request, terraformCommand);
 	const name = request.name;
 	const target = request.target!.dir;
 	const mocks = allowedMocks(request, terraformCommand);

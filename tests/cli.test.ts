@@ -754,6 +754,46 @@ describe('CLI configuration discovery', function () {
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
+	it('renders dependencies that read no outputs with neither executable on PATH', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-tfpath-unread-'));
+		const empty = path.join(root, 'empty');
+		const unit = path.join(root, 'unit');
+		await fs.mkdir(empty);
+		await fs.mkdir(unit);
+		await fs.writeFile(path.join(unit, 'terragrunt.hcl'), [
+			'dependency "shard" {',
+			'  expansion {',
+			'    count = 2',
+			'  }',
+			'  config_path  = "../shard-${count.index}"',
+			'  skip_outputs = true',
+			'  mock_outputs = { name = "shard-${count.index}" }',
+			'}',
+			'dependency "vpc" {',
+			'  config_path  = "../vpc"',
+			'  skip_outputs = true',
+			'  mock_outputs = { id = "vpc-mock" }',
+			'}',
+			'dependency "off" {',
+			'  config_path  = "../off"',
+			'  enabled      = false',
+			'  mock_outputs = { id = "off-mock" }',
+			'}',
+			'inputs = {',
+			'  shard = dependency.shard[1].outputs.name',
+			'  vpc   = dependency.vpc.outputs.id',
+			'  off   = dependency.off.outputs.id',
+			'}',
+			''
+		].join('\n'));
+		const cli = path.resolve('dist/cli.cjs');
+		const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', unit],
+			{encoding: 'utf8', env: {PATH: empty}});
+		expect(result.status).to.equal(0, result.stderr);
+		expect(JSON.parse(result.stdout).inputs).to.deep.equal({shard: 'shard-1', vpc: 'vpc-mock', off: 'off-mock'});
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
 	it('runs the executable named with --tf-path when neither default is on PATH', async () => {
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-tfpath-named-'));
 		const empty = path.join(root, 'empty');
