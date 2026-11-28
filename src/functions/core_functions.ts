@@ -153,14 +153,7 @@ export const coreFunctionGroup = {
         get_terragrunt_source_cli_flag: async (
             _args: RuntimeValue<ValueType>[],
             context: FunctionContext
-        ): Promise<RuntimeValue<ValueType>> => {
-            const cliArgs = context.terraformCliArgs ?? [];
-            const index = cliArgs.findIndex(argument => argument === '--terragrunt-source');
-            if (index !== -1 && index + 1 < cliArgs.length) {
-                return makeStringValue(cliArgs[index + 1]);
-            }
-            return makeStringValue('');
-        },
+        ): Promise<RuntimeValue<ValueType>> => makeStringValue(context.terragruntSource ?? ''),
         run_cmd: async (
             args: RuntimeValue<ValueType>[],
             context: FunctionContext

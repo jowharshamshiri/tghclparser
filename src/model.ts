@@ -440,6 +440,8 @@ export interface FunctionContext {
 	};
 	terraformCommand?: string;
 	terraformCliArgs?: string[];
+	/** The source `--source` names, which get_terragrunt_source_cli_flag() answers; empty when none is named. */
+	terragruntSource?: string;
 	experiments?: string[];
 	workspaceTrusted?: boolean;
 	workspaceRoot?: string;

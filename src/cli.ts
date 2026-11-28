@@ -12,7 +12,9 @@ import { DiagnosticSeverity } from 'vscode-languageserver';
 
 import { CtyNumber } from './cty-number';
 import { ConfigEvaluator, UnresolvedDependencyOutputError, runtimeValueToPlain } from './Evaluator';
-import type { DependencyRequest } from './Evaluator';
+import type { DependencyRequest, RunSettings } from './Evaluator';
+import { goParseDuration, goParseInt } from './go-parse';
+import { orderedCliArgs, singleDashFlag } from './iacargs';
 import { compareStrings, convertToRuntimeValue, makeObjectValue, parseJsonDocument } from './functions/utils';
 import type { RuntimeValue, ValueType } from './model';
 import type { FunctionDefinition } from './model';
@@ -22,7 +24,7 @@ import { isLocalSource, splitModuleSource } from './module-variables';
 import { formatHcl } from './hcl-format';
 import { HclSyntaxError } from './hcl-syntax';
 import { ParsedDocument } from './ParsedDocument';
-import { filterFiles, FilterSyntaxError, parseFilter } from './terragrunt-filter';
+import { filterFiles, FilterSyntaxError, parseFilter, parseFilterQueries, pathGlobProblem } from './terragrunt-filter';
 import type { Filter } from './terragrunt-filter';
 import { unifiedDiff } from './unified-diff';
 import { createRegistryResolver } from './registry';
@@ -202,19 +204,27 @@ function executionUsage(): string {
 
 function renderUsage(): string {
 	return [
-		'Usage: tghclp render [options]',
+		'Usage: tghclp render [options] [arguments] [-- arguments]',
 		'',
 		'Prints a unit\'s configuration with its includes, locals and functions resolved, as HCL unless JSON is asked',
-		'for. The global options are taken after the command too.',
+		'for. The global options are taken after the command too, and so are those of `terragrunt run`, each with its',
+		'TG_ environment variable. The arguments that are not options, and those after --, go to',
+		'get_terraform_cli_args() after render, in the order Terragrunt gives OpenTofu its arguments.',
 		'',
 		'Options:',
-		'  --format <hcl|json>   The output format (default: hcl)',
-		'  --json                Print the configuration as JSON; equivalent to --format=json, and wins over',
-		'                        --format=hcl',
-		'  --working-dir <path>  Directory containing the configuration (default: current directory)',
-		'  --config <file>       Configuration filename (default: terragrunt.hcl.json when present, else',
-		'                        terragrunt.hcl)',
-		'  --help                Show this help'
+		'  --format <hcl|json>      The output format (default: hcl)',
+		'  --json                   Print the configuration as JSON; equivalent to --format=json, and wins over',
+		'                           --format=hcl',
+		'  --working-dir <path>     Directory containing the configuration (default: current directory)',
+		'  --config <file>          Configuration filename (default: terragrunt.hcl.json when present, else',
+		'                           terragrunt.hcl)',
+		'  --source <url>           What get_terragrunt_source_cli_flag() answers',
+		'  --tf-path <path>         The OpenTofu/Terraform executable that reads dependency outputs (default: tofu',
+		'                           on PATH, otherwise terraform)',
+		'  --no-dependency-outputs  Read no dependency outputs: a dependency gives its mock outputs, if any',
+		'  --filters-file <file>    The filter file read and checked before rendering (default: .terragrunt-filters)',
+		'  --no-filters-file        Read no filter file',
+		'  --help                   Show this help'
 	].join('\n');
 }
 
@@ -881,13 +891,16 @@ function valuedExecutionFlag(argument: string): 'working-dir' | 'tf-path' | unde
 const FORMAT_EXCLUDED_NAMES = ['.terragrunt-cache', '.boilerplate', '.terragrunt-stack'];
 
 /**
- * The global flags of Terragrunt v1.2.2 that take a value, which every command takes after its name, and whether each
- * may be given more than once.
+ * How a flag that takes a value reads it, as the Terragrunt flag of that type does: once, as text or as an integer that
+ * Terragrunt calls 32-bit or 64-bit, or any number of times, each value on its own or a `KEY=VALUE` entry.
  */
-const GLOBAL_VALUE_FLAGS: Record<string, 'once' | 'many'> = {
-	'working-dir': 'once', 'experiment': 'many', 'log-custom-format': 'once', 'log-format': 'once', 'log-level': 'once',
-	'no-tip': 'many', 'profile-cpu': 'once', 'profile-dir': 'once', 'profile-goroutine': 'once', 'profile-mem': 'once',
-	'strict-control': 'many'
+type ValueKind = 'string' | 'int' | 'int64' | 'slice' | 'map';
+
+/** The global flags of Terragrunt v1.2.2 that take a value, which every command takes after its name, by kind. */
+const GLOBAL_VALUE_FLAGS: Record<string, ValueKind> = {
+	'working-dir': 'string', 'experiment': 'slice', 'log-custom-format': 'string', 'log-format': 'string', 'log-level': 'string',
+	'no-tip': 'slice', 'profile-cpu': 'string', 'profile-dir': 'string', 'profile-goroutine': 'string', 'profile-mem': 'string',
+	'strict-control': 'slice'
 };
 
 /** Its global flags that are switches. */
@@ -991,8 +1004,8 @@ const GLOBAL_ENVIRONMENT: Record<string, string[]> = {
 	'profile-dir': ['TG_PROFILE_DIR']
 };
 
-/** The deprecated names of `--log-format` that the legacy-logs strict control forbids as well. */
-const LEGACY_LOG_ENVIRONMENT = ['TERRAGRUNT_DISABLE_LOG_FORMATTING', 'TERRAGRUNT_JSON_LOG', 'TERRAGRUNT_TF_LOGS_TO_JSON'];
+/** The deprecated variables that the legacy-logs strict control forbids as well. */
+const LEGACY_LOG_ENVIRONMENT = ['TERRAGRUNT_DISABLE_LOG_FORMATTING', 'TERRAGRUNT_JSON_LOG', 'TERRAGRUNT_TF_LOGS_TO_JSON', 'TERRAGRUNT_INCLUDE_MODULE_PREFIX'];
 
 /**
  * The global flags whose values each enable something, so that the values in the environment and on the command
@@ -1009,11 +1022,28 @@ interface CommandFlags {
 
 /** The flags a command takes besides the global ones. */
 interface CommandFlagTable {
-	values: Record<string, 'once' | 'many'>;
+	/** The flags that take a value, by kind. */
+	values: Record<string, ValueKind>;
 	switches: string[];
 	aliases?: Record<string, string>;
-	/** The environment variables that set each of them, the current name first, as {@link GLOBAL_ENVIRONMENT}. */
+	/**
+	 * The environment variables that set each flag, the current name first, as {@link GLOBAL_ENVIRONMENT}, in the order
+	 * Terragrunt carries out the flags, which is the order their warnings come in.
+	 */
 	environment: Record<string, string[]>;
+	/** Deprecated variables Terragrunt reads without a word, each setting the switch it names to the opposite of its value. */
+	negatedEnvironment?: Record<string, string>;
+	/** Checks of a flag's value made as it is set, beyond what its kind takes, each answering why a value is refused. */
+	checks?: Record<string, (value: string) => string | undefined>;
+	/** How a map flag splits text at a separator, where not at each occurrence of it. */
+	splitters?: Record<string, (text: string, separator: string) => string[]>;
+	/** The deprecated flags, each evaluating the strict control of its name when it is turned on or given a value. */
+	deprecated?: Record<string, { warning: string; error: string }>;
+	/**
+	 * Checks made once every flag is read, as Terragrunt's flag actions make them, each answering why what was asked for
+	 * is refused.
+	 */
+	actions?: Record<string, (settings: CommandSettings) => string | undefined>;
 }
 
 /** What a command was asked for, by its flags and by the environment variables that set them. */
@@ -1024,14 +1054,102 @@ export interface CommandSettings {
 	switchOf(flag: string): boolean;
 	/** A flag's values: the command line's, else the environment's; for an enabling flag, both. */
 	valuesOf(flag: string): string[];
+	/** A map flag's entries, from its values, keys and values trimmed and a later entry over an earlier one. */
+	entriesOf(flag: string): Map<string, string>;
 	/** The arguments that are not flags, those after `--` included. */
 	positional: string[];
 }
 
+/** The characters Go's `unicode.IsSpace` accepts, by code point. */
+const GO_SPACE_CODES = [
+	0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+	0x2008, 0x2009, 0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000
+];
+
+/** What Go's `strings.TrimSpace` removes from each end of text. */
+const GO_SPACE = (() => {
+	const space = `[${GO_SPACE_CODES.map(code => String.fromCodePoint(code)).join('')}]+`;
+	return new RegExp(`^${space}|${space}$`, 'gu');
+})();
+
 /**
- * Reads a command's flags as Terragrunt's command line does: the command's own and the global ones, with one dash or
- * two and a value after `=` or as the next argument; a flag that takes a value once, or a switch, refused when it is
- * given again; and each global flag's value checked as it is set.
+ * Splits a map flag's text at a separator, as the flag's splitter does.
+ *
+ * @param flag the flag.
+ * @param text the text.
+ * @param separator `=` between a key and its value, `,` between the entries of a variable.
+ * @param table the command's flags.
+ * @returns the parts.
+ */
+function splitFlagText(flag: string, text: string, separator: string, table: CommandFlagTable): string[] {
+	return table.splitters?.[flag]?.(text, separator) ?? text.split(separator);
+}
+
+/**
+ * Reads a map flag's entry: a key and a value either side of one `=`, each trimmed.
+ *
+ * @returns the key and value, or undefined when the text is not one entry.
+ */
+function flagEntry(flag: string, text: string, table: CommandFlagTable): [string, string] | undefined {
+	const parts = splitFlagText(flag, text, '=', table);
+	return parts.length === 2 ? [parts[0].replace(GO_SPACE, ''), parts[1].replace(GO_SPACE, '')] : undefined;
+}
+
+/**
+ * Checks a value of a flag as Terragrunt does when it sets the flag: what the flag's kind takes, then the flag's own
+ * check.
+ *
+ * @param name the flag.
+ * @param value the value.
+ * @param table the command's flags.
+ * @returns why the value is refused, or undefined when it is taken.
+ */
+function flagValueProblem(name: string, value: string, table: CommandFlagTable): string | undefined {
+	switch (table.values[name] ?? GLOBAL_VALUE_FLAGS[name]) {
+		case 'int':
+			if (goParseInt(value) === undefined) return 'must be 32-bit integer';
+			break;
+		case 'int64':
+			if (goParseInt(value) === undefined) return 'must be 64-bit integer';
+			break;
+		case 'map':
+			if (flagEntry(name, value, table) === undefined) return `invalid key-value pair, expected format KEY=VALUE, got ${value}.`;
+			break;
+	}
+	return globalValueProblem(name, value) ?? table.checks?.[name]?.(value);
+}
+
+/**
+ * How a deprecated variable's warning gives the value the flag took from it, as the flag shows its value: a switch as
+ * true or false, an integer in decimal, a map's entries in order, and a list's values twice over, since Terragrunt reads
+ * a list's variables once for each of the two sets of flags it parses with.
+ *
+ * @param flag the flag.
+ * @param kind the flag's kind, undefined for a switch.
+ * @param values what the variables gave, each checked.
+ * @param table the command's flags.
+ * @returns the value as the warning gives it.
+ */
+function warnedValue(flag: string, kind: ValueKind | undefined, values: string[], table: CommandFlagTable): string {
+	switch (kind) {
+		case undefined:
+			return String(parseSwitch(values[0]));
+		case 'int':
+		case 'int64':
+			return String(goParseInt(values[0]));
+		case 'slice':
+			return [...values, ...values].join(',');
+		case 'map':
+			return [...new Map(values.map(value => flagEntry(flag, value, table)!))].map(([key, value]) => `${key}=${value}`).sort(compareStrings).join(',');
+		default:
+			return values[0];
+	}
+}
+
+/**
+ * Reads a command's flags as Terragrunt's command line does: each argument trimmed and an empty one dropped, then the
+ * command's own flags and the global ones, with one dash or two and a value after `=` or as the next argument; a flag
+ * that takes a value once, or a switch, refused when it is given again; and each value checked as it is set.
  *
  * @param argv the arguments after the command's name; `--` ends the flags.
  * @param table the command's own flags.
@@ -1044,16 +1162,18 @@ function readCommandFlags(argv: string[], table: CommandFlagTable): CommandFlags
 	const switchNames = [...GLOBAL_SWITCHES, ...table.switches];
 	const aliases = { ...GLOBAL_ALIASES, ...table.aliases };
 	const flags: CommandFlags = { values: new Map(), switches: new Map(), positional: [] };
+	// Terragrunt trims every argument and drops the empty ones before it reads any.
+	const args = argv.map(argument => argument.replace(GO_SPACE, '')).filter(argument => argument !== '');
 	let noColorSeen = false;
-	for (let index = 0; index < argv.length; index++) {
-		const argument = argv[index];
+	for (let index = 0; index < args.length; index++) {
+		const argument = args[index];
 		// Terragrunt keeps only the first --no-color, in any spelling, before it reads the flags.
 		if (argument.startsWith('-') && argument.slice(1).replace(/^-/, '').split('=')[0] === 'no-color') {
 			if (noColorSeen) continue;
 			noColorSeen = true;
 		}
 		if (argument === '--') {
-			flags.positional.push(...argv.slice(index + 1));
+			flags.positional.push(...args.slice(index + 1));
 			break;
 		}
 		if (!argument.startsWith('-') || argument === '-') {
@@ -1075,25 +1195,27 @@ function readCommandFlags(argv: string[], table: CommandFlagTable): CommandFlags
 			flags.switches.set(name, value);
 			continue;
 		}
-		const arity = valueFlags[name];
-		if (arity === undefined) throw new Error(`flag provided but not defined: -${written}`);
-		const value = inline ?? argv[++index];
+		const kind = valueFlags[name];
+		if (kind === undefined) throw new Error(`flag provided but not defined: -${written}`);
+		const value = inline ?? args[++index];
 		if (value === undefined) throw new Error(`flag needs an argument: -${written}`);
-		const problem = globalValueProblem(name, value);
+		const problem = flagValueProblem(name, value, table);
 		if (problem !== undefined) throw new Error(`invalid value "${value}" for flag -${written}: ${problem}`);
-		if (arity === 'once' && flags.values.has(name)) throw new Error(`invalid value "${value}" for flag -${written}: setting the flag multiple times`);
+		if (kind !== 'slice' && kind !== 'map' && flags.values.has(name)) throw new Error(`invalid value "${value}" for flag -${written}: setting the flag multiple times`);
 		flags.values.set(name, [...(flags.values.get(name) ?? []), value]);
 	}
 	return flags;
 }
 
 /**
- * Reads what a command was asked for as Terragrunt reads it: first the environment variable of each flag, the current
- * name before the deprecated ones, its value checked as the flag's would be, then the command line, which overrides
- * it. A deprecated variable that the command line does not override is warned about, or refused under strict mode
- * or a strict control against deprecated variables, and each completed experiment or strict control asked for is
- * warned about, since setting one no longer does anything. Neither warning is given when help or the version is
- * asked for.
+ * Reads what a command was asked for as Terragrunt reads it: first the environment variables of each flag, the current
+ * name before the deprecated ones, each value checked as the flag's would be, then the command line, which overrides
+ * them. Then, as Terragrunt carries out the flags, the global ones before the command's own: a deprecated variable that
+ * the command line does not override is warned about, or refused under strict mode or a strict control against
+ * deprecated variables; each completed experiment or strict control asked for is warned about, since setting one no
+ * longer does anything; and each of the command's deprecated flags that is set is warned about, or refused under strict
+ * mode or its own strict control, before the command's checks of what was asked for together. None of that is done
+ * when help or the version is asked for.
  *
  * @param argv the arguments after the command's name.
  * @param table the command's own flags.
@@ -1113,50 +1235,72 @@ function readCommandSettings(argv: string[], table: CommandFlagTable, env: NodeJ
 		return value;
 	};
 	for (const [flag, names] of Object.entries(environment)) {
-		// An empty variable is unset.
-		const name = names.find(candidate => env[candidate] !== undefined && env[candidate] !== '');
-		if (name === undefined) continue;
-		const text = env[name]!;
-		fromEnvironment.set(flag, { name, value: text });
-		if (valueFlags[flag] === undefined) {
-			environmentSwitches.set(flag, switchFromEnvironment(name, text));
+		const kind = valueFlags[flag];
+		// An empty variable is unset. A flag that takes one value reads the first variable set, and one that takes many
+		// reads them all.
+		const set = names.filter(candidate => env[candidate] !== undefined && env[candidate] !== '');
+		if (set.length === 0) continue;
+		if (kind === undefined) {
+			const value = switchFromEnvironment(set[0], env[set[0]]!);
+			environmentSwitches.set(flag, value);
+			fromEnvironment.set(flag, { name: set[0], value: warnedValue(flag, kind, [env[set[0]]!], table) });
 			continue;
 		}
-		const items = valueFlags[flag] === 'many' ? text.split(',') : [text];
-		for (const item of items) {
-			const problem = globalValueProblem(flag, item);
-			if (problem !== undefined) throw new Error(`invalid value "${item}" for env var ${name}: ${problem}`);
+		const many = kind === 'slice' || kind === 'map';
+		const read = many ? set : [set[0]];
+		const values: string[] = [];
+		for (const name of read) {
+			// A list's variable holds its values between commas, and an empty one is no value.
+			const items = many ? splitFlagText(flag, env[name]!, ',', table).filter(item => item !== '') : [env[name]!];
+			for (const item of items) {
+				const problem = flagValueProblem(flag, item, table);
+				if (problem !== undefined) throw new Error(`invalid value "${item}" for env var ${name}: ${problem}`);
+			}
+			values.push(...items);
 		}
-		environmentValues.set(flag, items);
+		if (values.length === 0) continue;
+		environmentValues.set(flag, values);
+		fromEnvironment.set(flag, { name: read[read.length - 1], value: warnedValue(flag, kind, values, table) });
+	}
+	for (const [name, flag] of Object.entries(table.negatedEnvironment ?? {})) {
+		if (env[name] === undefined || env[name] === '') continue;
+		const value = switchFromEnvironment(name, env[name]!);
+		if (!environmentSwitches.has(flag)) environmentSwitches.set(flag, !value);
 	}
 	// OpenTofu's TF_INPUT=false asks for what --non-interactive does, and is read when nothing else sets it.
 	if (!environmentSwitches.has('non-interactive') && env.TF_INPUT !== undefined && env.TF_INPUT !== '') {
 		environmentSwitches.set('non-interactive', !switchFromEnvironment('TF_INPUT', env.TF_INPUT));
 	}
 	const flags = readCommandFlags(argv, table);
+	const valuesOf = (flag: string): string[] => {
+		const written = flags.values.get(flag);
+		const set = environmentValues.get(flag) ?? [];
+		if (ENABLING_FLAGS.includes(flag)) return [...set, ...written ?? []];
+		return written ?? set;
+	};
 	const settings: CommandSettings = {
 		given: flag => flags.switches.has(flag) || flags.values.has(flag) || fromEnvironment.has(flag),
 		switchOf: flag => flags.switches.get(flag) ?? environmentSwitches.get(flag) ?? false,
-		valuesOf: flag => {
-			const written = flags.values.get(flag);
-			const set = environmentValues.get(flag) ?? [];
-			if (ENABLING_FLAGS.includes(flag)) return [...set, ...written ?? []];
-			return written ?? set;
-		},
+		valuesOf,
+		entriesOf: flag => new Map(valuesOf(flag).map(value => flagEntry(flag, value, table)!)),
 		positional: flags.positional
 	};
 	if (flags.switches.has('help') || flags.switches.has('version')) return settings;
 
 	const controls = settings.valuesOf('strict-control');
-	const strict = settings.switchOf('strict-mode') || controls.includes('deprecated-env-vars') || controls.includes('terragrunt-prefix-env-vars');
-	for (const [flag, used] of fromEnvironment) {
+	const strictMode = settings.switchOf('strict-mode');
+	const strict = strictMode || controls.includes('deprecated-env-vars') || controls.includes('terragrunt-prefix-env-vars');
+	const warnDeprecatedVariable = (flag: string): void => {
+		const used = fromEnvironment.get(flag);
+		if (used === undefined) return;
 		const current = environment[flag][0];
-		if (used.name === current || flags.switches.has(flag) || flags.values.has(flag)) continue;
+		if (used.name === current || flags.switches.has(flag) || flags.values.has(flag)) return;
 		if (strict || (LEGACY_LOG_ENVIRONMENT.includes(used.name) && controls.includes('legacy-logs'))) {
 			throw new Error(`The \`${used.name}\` environment variable is no longer supported. Use \`${current}=${used.value}\` instead.`);
 		}
 		console.error(`The \`${used.name}\` environment variable is deprecated and will be removed in a future version of Terragrunt. Use \`${current}=${used.value}\` instead.`);
-	}
+	};
+	for (const flag of Object.keys(GLOBAL_ENVIRONMENT)) warnDeprecatedVariable(flag);
 	const experiments = [...new Set(settings.valuesOf('experiment'))].filter(name => EXPERIMENTS[name] === 'completed').sort();
 	if (experiments.length > 0) {
 		console.error(`The following experiment(s) are already completed: ${experiments.join(', ')}. Please remove any completed experiments, as setting them no longer does anything. For a list of all ongoing experiments, and the outcomes of previous experiments, see https://docs.terragrunt.com/reference/experiments`);
@@ -1165,15 +1309,36 @@ function readCommandSettings(argv: string[], table: CommandFlagTable, env: NodeJ
 	if (completedControls.length > 0) {
 		console.error(`The following strict control(s) are already completed: ${completedControls.join(', ')}. Please remove any completed strict controls, as setting them no longer does anything. For a list of all ongoing strict controls, and the outcomes of previous strict controls, see https://docs.terragrunt.com/reference/strict-mode or get the actual list by running the \`terragrunt info strict\` command.`);
 	}
+	for (const flag of Object.keys(table.environment)) {
+		warnDeprecatedVariable(flag);
+		const deprecated = table.deprecated?.[flag];
+		if (deprecated !== undefined && (settings.switchOf(flag) || (valueFlags[flag] !== undefined && settings.valuesOf(flag).length > 0))) {
+			if (strictMode || controls.includes(flag)) throw new Error(deprecated.error);
+			console.error(deprecated.warning);
+		}
+		const problem = table.actions?.[flag]?.(settings);
+		if (problem !== undefined) throw new Error(problem);
+	}
 	return settings;
+}
+
+/**
+ * Checks a `--parallelism` value as Terragrunt's flag does once it reads it as an integer.
+ *
+ * @param value the value.
+ * @returns why it is refused, or undefined when it is taken.
+ */
+function parallelismProblem(value: string): string | undefined {
+	return goParseInt(value)! <= 0n ? 'must be positive' : undefined;
 }
 
 /** The flags of `terragrunt hcl format` besides the global ones. */
 const FORMAT_FLAGS: CommandFlagTable = {
 	values: {
-		'file': 'once', 'exclude-dir': 'many', 'filter': 'many', 'filters-file': 'once', 'discovery-boundary': 'once',
-		'parallelism': 'once'
+		'file': 'string', 'exclude-dir': 'slice', 'filter': 'slice', 'filters-file': 'string', 'discovery-boundary': 'string',
+		'parallelism': 'int'
 	},
+	checks: { 'parallelism': parallelismProblem },
 	switches: [
 		'check', 'diff', 'stdin', 'filter-affected', 'filter-allow-destroy', 'no-filters-file', 'queue-ignore-dag-order',
 		'queue-ignore-errors'
@@ -1252,8 +1417,6 @@ async function parseFormatArgs(argv: string[], env: NodeJS.ProcessEnv): Promise<
 	// Help and version are shown whatever value they are given, as Terragrunt shows them.
 	if (given('help')) return 'help';
 	if (given('version')) return 'version';
-	const parallelism = valuesOf('parallelism')[0];
-	if (parallelism !== undefined && !/^[+-]?\d+$/.test(parallelism)) throw new Error(`invalid value "${parallelism}" for flag -parallelism: must be 32-bit integer`);
 
 	const workingDir = path.resolve(valuesOf('working-dir')[0] ?? process.cwd());
 	// An empty value names no file, as when the flag is not given.
@@ -1659,13 +1822,210 @@ async function stackLifecycle(command: 'run' | 'output' | 'clean', argv: string[
 	return executeTerraformCommand(executionArgs);
 }
 
-/** The flags of `terragrunt render` besides the global ones, with `--config`, the one flag of `run` it reads. */
+/**
+ * Whether the offline-cas experiment is on, which the flags of CAS's offline mode need: asked for by name, or by
+ * experiment mode, which turns on every experiment that is not completed.
+ */
+function offlineCasEnabled(settings: CommandSettings): boolean {
+	return settings.valuesOf('experiment').includes('offline-cas') || settings.switchOf('experiment-mode');
+}
+
+/**
+ * The first of a flag's paths that does not compile as a glob, as Terragrunt finds when the flag turns each into a
+ * filter.
+ *
+ * @param flag the flag.
+ * @returns a check of what was asked for.
+ */
+function pathGlobsAction(flag: string): (settings: CommandSettings) => string | undefined {
+	return settings => settings.valuesOf(flag).map(pathGlobProblem).find(problem => problem !== undefined);
+}
+
+/** What Terragrunt's experiment check says of a flag of CAS's offline mode without the offline-cas experiment. */
+const casExperimentRequired = (flag: string): string => `--${flag} requires the 'offline-cas' experiment to be enabled (e.g., --experiment=offline-cas)`;
+
+/** What Terragrunt says when CAS's offline mode is asked for with a refresh. */
+const CAS_OFFLINE_AND_REFRESH = 'Using the `--cas-offline` and `--cas-refresh` flags simultaneously is not supported: offline mode answers from the persisted probe cache that refresh ignores.';
+
+/**
+ * The flags of Terragrunt v1.2.2's `run` besides the global ones, which `render` takes as well, as Terragrunt reads each
+ * and with the variables that set each, in the order of their names, which is the order Terragrunt carries them out in.
+ */
+const RUN_FLAGS: CommandFlagTable = {
+	values: {
+		'auth-provider-cmd': 'string', 'cas-clone-depth': 'int', 'cas-probe-ttl': 'string', 'config': 'string',
+		'discovery-boundary': 'string', 'download-dir': 'string', 'engine-cache-path': 'string', 'engine-log-level': 'string',
+		'feature': 'map', 'filter': 'slice', 'filters-file': 'string', 'graph-root': 'string', 'iam-assume-role': 'string',
+		'iam-assume-role-duration': 'int64', 'iam-assume-role-session-name': 'string', 'iam-assume-role-web-identity-token': 'string',
+		'json-out-dir': 'string', 'out-dir': 'string', 'parallelism': 'int', 'provider-cache-dir': 'string',
+		'provider-cache-hostname': 'string', 'provider-cache-port': 'int', 'provider-cache-registry-names': 'slice',
+		'provider-cache-token': 'string', 'queue-exclude-dir': 'slice', 'queue-excludes-file': 'string', 'queue-include-dir': 'slice',
+		'queue-include-units-reading': 'slice', 'report-file': 'string', 'report-format': 'string', 'report-schema-file': 'string',
+		'source': 'string', 'source-map': 'map', 'tf-path': 'string', 'units-that-include': 'slice', 'version-manager-file-name': 'slice'
+	},
+	switches: [
+		'backend-bootstrap', 'backend-require-bootstrap', 'cas-offline', 'cas-refresh', 'dependency-fetch-output-from-state',
+		'destroy-dependencies-check', 'disable-bucket-update', 'disable-command-validation', 'engine-skip-check', 'experimental-engine',
+		'fail-fast', 'filter-affected', 'filter-allow-destroy', 'inputs-debug', 'no-auto-approve', 'no-auto-init',
+		'no-auto-provider-cache-dir', 'no-auto-retry', 'no-cas', 'no-dependency-fetch-output-from-state', 'no-dependency-outputs',
+		'no-destroy-dependencies-check', 'no-discovery-auth-provider-cmd', 'no-engine', 'no-filters-file', 'no-hooks',
+		'no-stack-generate', 'provider-cache', 'queue-exclude-external', 'queue-ignore-dag-order', 'queue-ignore-errors',
+		'queue-include-external', 'queue-strict-include', 'source-update', 'summary-disable', 'summary-per-unit', 'tf-forward-stdout',
+		'use-partial-parse-config-cache'
+	],
+	environment: {
+		'auth-provider-cmd': ['TG_AUTH_PROVIDER_CMD', 'TERRAGRUNT_AUTH_PROVIDER_CMD'],
+		'backend-bootstrap': ['TG_BACKEND_BOOTSTRAP'],
+		'backend-require-bootstrap': ['TG_BACKEND_REQUIRE_BOOTSTRAP', 'TERRAGRUNT_FAIL_ON_STATE_BUCKET_CREATION'],
+		'cas-clone-depth': ['TG_CAS_CLONE_DEPTH'],
+		'cas-offline': ['TG_CAS_OFFLINE'],
+		'cas-probe-ttl': ['TG_CAS_PROBE_TTL'],
+		'cas-refresh': ['TG_CAS_REFRESH'],
+		'config': ['TG_CONFIG', 'TERRAGRUNT_CONFIG'],
+		'dependency-fetch-output-from-state': ['TG_DEPENDENCY_FETCH_OUTPUT_FROM_STATE', 'TERRAGRUNT_FETCH_DEPENDENCY_OUTPUT_FROM_STATE'],
+		'destroy-dependencies-check': ['TG_DESTROY_DEPENDENCIES_CHECK'],
+		'disable-bucket-update': ['TG_DISABLE_BUCKET_UPDATE', 'TERRAGRUNT_DISABLE_BUCKET_UPDATE'],
+		'disable-command-validation': ['TG_DISABLE_COMMAND_VALIDATION', 'TERRAGRUNT_DISABLE_COMMAND_VALIDATION'],
+		'discovery-boundary': ['TG_DISCOVERY_BOUNDARY'],
+		'download-dir': ['TG_DOWNLOAD_DIR', 'TERRAGRUNT_DOWNLOAD', 'TERRAGRUNT_DOWNLOAD_DIR'],
+		'engine-cache-path': ['TG_ENGINE_CACHE_PATH', 'TERRAGRUNT_ENGINE_CACHE_PATH'],
+		'engine-log-level': ['TG_ENGINE_LOG_LEVEL', 'TERRAGRUNT_ENGINE_LOG_LEVEL'],
+		'engine-skip-check': ['TG_ENGINE_SKIP_CHECK', 'TERRAGRUNT_ENGINE_SKIP_CHECK'],
+		'experimental-engine': ['TG_EXPERIMENTAL_ENGINE', 'TERRAGRUNT_EXPERIMENTAL_ENGINE'],
+		'fail-fast': ['TG_FAIL_FAST'],
+		'feature': ['TG_FEATURE', 'TERRAGRUNT_FEATURE'],
+		'filter': ['TG_FILTER'],
+		'filter-affected': ['TG_FILTER_AFFECTED'],
+		'filter-allow-destroy': ['TG_FILTER_ALLOW_DESTROY'],
+		'filters-file': ['TG_FILTERS_FILE'],
+		'graph-root': ['TG_GRAPH_ROOT', 'TERRAGRUNT_GRAPH_ROOT'],
+		'iam-assume-role': ['TG_IAM_ASSUME_ROLE', 'TERRAGRUNT_IAM_ROLE'],
+		'iam-assume-role-duration': ['TG_IAM_ASSUME_ROLE_DURATION', 'TERRAGRUNT_IAM_ASSUME_ROLE_DURATION'],
+		'iam-assume-role-session-name': ['TG_IAM_ASSUME_ROLE_SESSION_NAME', 'TERRAGRUNT_IAM_ASSUME_ROLE_SESSION_NAME'],
+		'iam-assume-role-web-identity-token': [
+			'TG_IAM_ASSUME_ROLE_WEB_IDENTITY_TOKEN', 'TERRAGRUNT_IAM_WEB_IDENTITY_TOKEN', 'TERRAGRUNT_IAM_ASSUME_ROLE_WEB_IDENTITY_TOKEN'
+		],
+		'inputs-debug': ['TG_INPUTS_DEBUG', 'TERRAGRUNT_DEBUG'],
+		'json-out-dir': ['TG_JSON_OUT_DIR', 'TERRAGRUNT_JSON_OUT_DIR'],
+		'no-auto-approve': ['TG_NO_AUTO_APPROVE'],
+		'no-auto-init': ['TG_NO_AUTO_INIT'],
+		'no-auto-provider-cache-dir': ['TG_NO_AUTO_PROVIDER_CACHE_DIR'],
+		'no-auto-retry': ['TG_NO_AUTO_RETRY'],
+		'no-cas': ['TG_NO_CAS'],
+		'no-dependency-fetch-output-from-state': ['TG_NO_DEPENDENCY_FETCH_OUTPUT_FROM_STATE'],
+		'no-dependency-outputs': ['TG_NO_DEPENDENCY_OUTPUTS'],
+		'no-destroy-dependencies-check': ['TG_NO_DESTROY_DEPENDENCIES_CHECK'],
+		'no-discovery-auth-provider-cmd': ['TG_NO_DISCOVERY_AUTH_PROVIDER_CMD'],
+		'no-engine': ['TG_NO_ENGINE'],
+		'no-filters-file': ['TG_NO_FILTERS_FILE'],
+		'no-hooks': ['TG_NO_HOOKS'],
+		'no-stack-generate': ['TG_NO_STACK_GENERATE'],
+		'out-dir': ['TG_OUT_DIR', 'TERRAGRUNT_OUT_DIR'],
+		'parallelism': ['TG_PARALLELISM', 'TERRAGRUNT_PARALLELISM'],
+		'provider-cache': ['TG_PROVIDER_CACHE', 'TERRAGRUNT_PROVIDER_CACHE'],
+		'provider-cache-dir': ['TG_PROVIDER_CACHE_DIR', 'TERRAGRUNT_PROVIDER_CACHE_DIR'],
+		'provider-cache-hostname': ['TG_PROVIDER_CACHE_HOSTNAME', 'TERRAGRUNT_PROVIDER_CACHE_HOSTNAME'],
+		'provider-cache-port': ['TG_PROVIDER_CACHE_PORT', 'TERRAGRUNT_PROVIDER_CACHE_PORT'],
+		'provider-cache-registry-names': ['TG_PROVIDER_CACHE_REGISTRY_NAMES', 'TERRAGRUNT_PROVIDER_CACHE_REGISTRY_NAMES'],
+		'provider-cache-token': ['TG_PROVIDER_CACHE_TOKEN', 'TERRAGRUNT_PROVIDER_CACHE_TOKEN'],
+		'queue-exclude-dir': ['TG_QUEUE_EXCLUDE_DIR', 'TERRAGRUNT_EXCLUDE_DIR'],
+		'queue-exclude-external': ['TG_QUEUE_EXCLUDE_EXTERNAL', 'TERRAGRUNT_IGNORE_EXTERNAL_DEPENDENCIES'],
+		'queue-excludes-file': ['TG_QUEUE_EXCLUDES_FILE', 'TERRAGRUNT_EXCLUDES_FILE'],
+		'queue-ignore-dag-order': ['TG_QUEUE_IGNORE_DAG_ORDER', 'TERRAGRUNT_IGNORE_DEPENDENCY_ORDER'],
+		'queue-ignore-errors': ['TG_QUEUE_IGNORE_ERRORS', 'TERRAGRUNT_IGNORE_DEPENDENCY_ERRORS'],
+		'queue-include-dir': ['TG_QUEUE_INCLUDE_DIR', 'TERRAGRUNT_INCLUDE_DIR'],
+		'queue-include-external': ['TG_QUEUE_INCLUDE_EXTERNAL', 'TERRAGRUNT_INCLUDE_EXTERNAL_DEPENDENCIES'],
+		'queue-include-units-reading': ['TG_QUEUE_INCLUDE_UNITS_READING', 'TERRAGRUNT_QUEUE_INCLUDE_UNITS_READING'],
+		'queue-strict-include': ['TG_QUEUE_STRICT_INCLUDE', 'TERRAGRUNT_STRICT_INCLUDE'],
+		'report-file': ['TG_REPORT_FILE'],
+		'report-format': ['TG_REPORT_FORMAT'],
+		'report-schema-file': ['TG_REPORT_SCHEMA_FILE'],
+		'source': ['TG_SOURCE', 'TERRAGRUNT_SOURCE'],
+		'source-map': ['TG_SOURCE_MAP', 'TERRAGRUNT_SOURCE_MAP'],
+		'source-update': ['TG_SOURCE_UPDATE', 'TERRAGRUNT_SOURCE_UPDATE'],
+		'summary-disable': ['TG_SUMMARY_DISABLE'],
+		'summary-per-unit': ['TG_SUMMARY_PER_UNIT'],
+		'tf-forward-stdout': ['TG_TF_FORWARD_STDOUT', 'TERRAGRUNT_FORWARD_TF_STDOUT', 'TERRAGRUNT_INCLUDE_MODULE_PREFIX'],
+		'tf-path': ['TG_TF_PATH', 'TERRAGRUNT_TFPATH'],
+		'units-that-include': ['TG_UNITS_THAT_INCLUDE', 'TERRAGRUNT_MODULES_THAT_INCLUDE'],
+		'use-partial-parse-config-cache': ['TG_USE_PARTIAL_PARSE_CONFIG_CACHE', 'TERRAGRUNT_USE_PARTIAL_PARSE_CONFIG_CACHE'],
+		'version-manager-file-name': ['TG_VERSION_MANAGER_FILE_NAME']
+	},
+	// The old names of the switches that turn something off read the opposite of what the switch says, without a warning.
+	negatedEnvironment: {
+		'TERRAGRUNT_AUTO_APPROVE': 'no-auto-approve', 'TERRAGRUNT_AUTO_INIT': 'no-auto-init', 'TERRAGRUNT_AUTO_RETRY': 'no-auto-retry'
+	},
+	checks: {
+		'parallelism': parallelismProblem,
+		'cas-probe-ttl': value => {
+			const ttl = goParseDuration(value);
+			if (typeof ttl !== 'bigint') return ttl.problem;
+			return ttl < 0n ? 'must not be negative' : undefined;
+		},
+		// An empty format is CSV's.
+		'report-format': value => value === '' || value === 'csv' || value === 'json' ? undefined : `unsupported report format: ${value}`
+	},
+	splitters: {
+		// A source URL's `?ref=` is not where its entry splits.
+		'source-map': (text, separator) => text.replaceAll('?ref=', '\0').split(separator).map(part => part.replaceAll('\0', '?ref='))
+	},
+	deprecated: {
+		'dependency-fetch-output-from-state': {
+			warning: 'The `--dependency-fetch-output-from-state` flag is deprecated. Dependency outputs are read from state by default as of v1.2.0. Remove the flag, or use --no-dependency-fetch-output-from-state to opt out.',
+			error: 'The `--dependency-fetch-output-from-state` flag is no longer supported. Dependency outputs are read from state by default as of v1.2.0. Remove the flag, or use --no-dependency-fetch-output-from-state to opt out.'
+		},
+		'disable-command-validation': {
+			warning: 'The `--disable-command-validation` flag is deprecated and will be removed in a future version of Terragrunt. Command validation has been removed entirely, and you can pass any command to `terragrunt run`.',
+			error: 'The `--disable-command-validation` flag is no longer supported. Command validation has been removed entirely, and you can pass any command to `terragrunt run`.'
+		},
+		'no-destroy-dependencies-check': {
+			warning: 'The `--no-destroy-dependencies-check` flag is deprecated and will be removed in a future version of Terragrunt. This flag is now ignored. Use `--destroy-dependencies-check` to enable dependency checks during destroy operations.',
+			error: 'The `--no-destroy-dependencies-check` flag is no longer supported. Use `--destroy-dependencies-check` to enable dependency checks during destroy operations.'
+		},
+		'queue-exclude-external': {
+			warning: 'The `--queue-exclude-external` flag is deprecated and will be removed in a future version of Terragrunt. External dependencies are now excluded by default.',
+			error: 'The `--queue-exclude-external` flag is no longer supported. External dependencies are now excluded by default. Use --queue-include-external to include them.'
+		},
+		'queue-strict-include': {
+			warning: 'The `--queue-strict-include` flag is deprecated and will be removed in a future version of Terragrunt. The behavior of Terragrunt when using `--queue-strict-include` is now the default behavior.',
+			error: 'The `--queue-strict-include` flag is no longer supported. The behavior of Terragrunt when using `--queue-strict-include` is now the default behavior.'
+		},
+		'units-that-include': {
+			warning: 'The `--units-that-include` flag is deprecated and will be removed in a future version of Terragrunt. Use `--filter=\'reading=<path>\'` to include units that include or read the specified configuration.',
+			error: 'The `--units-that-include` flag is no longer supported. Use `--filter=\'reading=<path>\'` to include units that include or read the specified configuration.'
+		}
+	},
+	actions: {
+		'cas-offline': settings => {
+			if (!settings.switchOf('cas-offline')) return undefined;
+			if (!offlineCasEnabled(settings)) return casExperimentRequired('cas-offline');
+			return settings.switchOf('cas-refresh') ? CAS_OFFLINE_AND_REFRESH : undefined;
+		},
+		'cas-probe-ttl': settings => settings.valuesOf('cas-probe-ttl').length > 0 && !offlineCasEnabled(settings) ? casExperimentRequired('cas-probe-ttl') : undefined,
+		'cas-refresh': settings => {
+			if (!settings.switchOf('cas-refresh')) return undefined;
+			if (!offlineCasEnabled(settings)) return casExperimentRequired('cas-refresh');
+			return settings.switchOf('cas-offline') ? CAS_OFFLINE_AND_REFRESH : undefined;
+		},
+		'queue-exclude-dir': pathGlobsAction('queue-exclude-dir'),
+		'queue-include-dir': pathGlobsAction('queue-include-dir'),
+		'queue-include-units-reading': pathGlobsAction('queue-include-units-reading'),
+		'units-that-include': pathGlobsAction('units-that-include')
+	}
+};
+
+/**
+ * The flags of `terragrunt render` besides the global ones: those of `run`, which Terragrunt carries out first, then
+ * render's own.
+ */
 const RENDER_FLAGS: CommandFlagTable = {
-	values: { 'format': 'once', 'config': 'once', 'out': 'once' },
-	switches: ['json', 'write', 'with-metadata', 'disable-dependent-modules', 'all'],
+	...RUN_FLAGS,
+	values: { ...RUN_FLAGS.values, 'format': 'string', 'out': 'string' },
+	switches: [...RUN_FLAGS.switches, 'json', 'write', 'with-metadata', 'disable-dependent-modules', 'all'],
 	aliases: { 'w': 'write', 'a': 'all', 'json-out': 'out' },
 	// Every flag of render's own is read from TG_RENDER_<NAME> as well, a name Terragrunt has deprecated.
 	environment: {
+		...RUN_FLAGS.environment,
 		'format': ['TG_FORMAT', 'TG_RENDER_FORMAT'],
 		'json': ['TG_JSON', 'TG_RENDER_JSON'],
 		'write': ['TG_WRITE', 'TG_RENDER_WRITE'],
@@ -1675,8 +2035,7 @@ const RENDER_FLAGS: CommandFlagTable = {
 			'TG_DISABLE_DEPENDENT_MODULES', 'TG_RENDER_JSON_DISABLE_DEPENDENT_MODULES', 'TERRAGRUNT_JSON_DISABLE_DEPENDENT_MODULES',
 			'TG_RENDER_DISABLE_DEPENDENT_MODULES'
 		],
-		'all': ['TG_ALL', 'TG_RENDER_ALL'],
-		'config': ['TG_CONFIG', 'TERRAGRUNT_CONFIG']
+		'all': ['TG_ALL', 'TG_RENDER_ALL']
 	}
 };
 
@@ -1697,15 +2056,16 @@ export function readRenderSettings(argv: string[], env: NodeJS.ProcessEnv): Comm
 
 /**
  * Runs `tghclp render`, which prints a unit's configuration as `terragrunt render` does: as HCL unless JSON is asked
- * for with `--json` or `--format json`, `--json` winning over `--format hcl`, and with the global flags taken after the
- * command.
+ * for with `--json` or `--format json`, `--json` winning over `--format hcl`, with the global flags and those of `run`
+ * taken after the command, and the arguments that are not flags handed to get_terraform_cli_args().
  *
  * @param argv the arguments after `render`.
  * @returns 0 once the configuration is printed, 2 when a part of it could not be resolved.
- * @throws when a flag is refused, the format is not hcl or json, or the configuration cannot be read.
+ * @throws when a flag is refused, the format is not hcl or json, a filter file holds a query that is not a filter, or
+ *   the configuration cannot be read.
  */
 async function renderConfig(argv: string[]): Promise<number> {
-	const { given, switchOf, valuesOf, positional } = readRenderSettings(argv, process.env);
+	const { given, switchOf, valuesOf, entriesOf, positional } = readRenderSettings(argv, process.env);
 	// Help and version are shown whatever value they are given, as Terragrunt shows them.
 	if (given('help')) {
 		console.log(renderUsage());
@@ -1715,15 +2075,28 @@ async function renderConfig(argv: string[]): Promise<number> {
 		await printVersion();
 		return 0;
 	}
-	const unsupported = RENDER_UNSUPPORTED_SWITCHES.find(name => switchOf(name)) ?? (given('out') ? 'out' : undefined);
+	// --filter renders every unit it selects, as --all does.
+	const unsupported = RENDER_UNSUPPORTED_SWITCHES.find(name => switchOf(name)) ?? ['out', 'filter'].find(name => given(name));
 	if (unsupported !== undefined) throw new Error(`tghclp render does not support --${unsupported}`);
-	// Terragrunt passes arguments that are not its flags on to OpenTofu, where get_terraform_cli_args() sees them.
-	if (positional.length > 0) throw new Error(`tghclp render does not pass arguments on to OpenTofu: ${positional.join(' ')}`);
 	const format = valuesOf('format')[0];
 	if (format !== undefined && format !== 'hcl' && format !== 'json') throw new Error(`invalid format: ${format}`);
 	// --json sets the format whatever value it is given, after --format, as Terragrunt's flag action does.
 	const json = given('json') || format === 'json';
 	const workingDir = path.resolve(valuesOf('working-dir')[0] ?? process.cwd());
+	// Terragrunt reads its filter files before the configuration, whether or not anything is filtered, and refuses a
+	// query in them that is not a filter: those of the excludes file, each negated, then those of the filters file.
+	const queries = (await filterFileLines(path.resolve(workingDir, valuesOf('queue-excludes-file')[0] ?? '.terragrunt-excludes'))).map(line => `!${line}`);
+	if (!switchOf('no-filters-file')) queries.push(...await filterFileLines(path.resolve(workingDir, valuesOf('filters-file')[0] ?? '.terragrunt-filters')));
+	parseFilterQueries(queries);
+	const tfPath = valuesOf('tf-path')[0];
+	const runSettings: RunSettings = {
+		source: valuesOf('source')[0] ?? '',
+		sourceMap: entriesOf('source-map'),
+		// A relative download directory is the working directory's.
+		downloadDir: path.resolve(workingDir, valuesOf('download-dir')[0] ?? '.terragrunt-cache'),
+		featureFlags: entriesOf('feature'),
+		authProviderCmd: valuesOf('auth-provider-cmd')[0]
+	};
 	let configName = valuesOf('config')[0];
 	// Terragrunt looks for its JSON configuration first.
 	configName ??= await pathExists(path.join(workingDir, 'terragrunt.hcl.json')) ? 'terragrunt.hcl.json' : 'terragrunt.hcl';
@@ -1740,9 +2113,20 @@ async function renderConfig(argv: string[]): Promise<number> {
 		process.stdout.write(json ? `${renderedJson(terragruntConfigAsCty(config))}\n` : terragruntConfigAsHcl(config));
 		return 0;
 	}
-	// Terragrunt passes OpenTofu -no-color when colour is turned off, and get_terraform_cli_args() sees it.
-	const terraformCliArgs = ['render', ...(switchOf('no-color') ? ['-no-color'] : [])];
-	const evaluator = evaluatorFor({terraformCommand: 'render', terraformCliArgs, experiments: valuesOf('experiment'), partialRender: true});
+	// The arguments that are not flags go to OpenTofu, flags with one dash, and so does -no-color when colour is turned
+	// off and they do not hold it already; get_terraform_cli_args() sees them in the order Terragrunt gives them.
+	const cliArgs = ['render', ...positional.map(singleDashFlag)];
+	if (switchOf('no-color') && !cliArgs.includes('-no-color')) cliArgs.push('-no-color');
+	const evaluator = evaluatorFor({
+		terraformCommand: 'render',
+		terraformCliArgs: orderedCliArgs(cliArgs),
+		experiments: valuesOf('experiment'),
+		// A relative path to the executable is the working directory's; a bare name is looked up on PATH.
+		tfPath: tfPath !== undefined && !path.isAbsolute(tfPath) && tfPath.includes(path.sep) ? path.join(workingDir, tfPath) : tfPath,
+		skipOutputs: switchOf('no-dependency-outputs'),
+		runSettings,
+		partialRender: true
+	});
 	const config = await evaluator.evaluateRenderedConfig(realConfig, content, root, true);
 	process.stdout.write(json ? `${renderedJson(terragruntConfigAsCty(config))}\n` : terragruntConfigAsHcl(config));
 	const unresolved = evaluator.unresolvedRenderFields();
@@ -1783,8 +2167,9 @@ async function renderConfig(argv: string[]): Promise<number> {
  *
  * @param options.skipOutputs never runs the binary for a dependency's outputs:
  *   they are the mocks the command is allowed, or unresolved, as Terragrunt's
- *   `hcl validate` sees them. Only for checking a configuration, never for
- *   running one.
+ *   `hcl validate` sees them, and as `render --no-dependency-outputs` asks.
+ *   Never for running a configuration.
+ * @param options.runSettings what the flags of `run` tell the evaluation.
  * @param options.readEncryptedSops reads a sops file that cannot be decrypted
  *   as written: its keys are there, and what is computed from its values is
  *   unresolved. Only `hcl validate --offline` sets it, and validation writes no
@@ -1799,6 +2184,7 @@ function evaluatorFor(options: {
 	partialRender?: boolean;
 	skipOutputs?: boolean;
 	readEncryptedSops?: boolean;
+	runSettings?: RunSettings;
 } = {}): ConfigEvaluator {
 	const terraformCommand = options.terraformCommand ?? '';
 	return new ConfigEvaluator({
@@ -1806,6 +2192,7 @@ function evaluatorFor(options: {
 		terraformCommand,
 		terraformCliArgs: options.terraformCliArgs ?? [],
 		...(options.experiments ? {experiments: options.experiments} : {}),
+		...(options.runSettings ? {runSettings: options.runSettings} : {}),
 		workspaceTrusted: true,
 		allowedPaths,
 		partialRender: options.partialRender,
