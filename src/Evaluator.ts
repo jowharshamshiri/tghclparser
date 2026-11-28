@@ -52,11 +52,27 @@ interface TNode {
 	};
 }
 
+/** What Terragrunt's `run` flags, which `render` takes as well, tell a configuration's evaluation. */
+export interface RunSettings {
+	/** `--source`: what get_terragrunt_source_cli_flag() answers; empty when it is not given. */
+	source: string;
+	/** `--source-map`: each source URL to replace, with its replacement. */
+	sourceMap: Map<string, string>;
+	/** `--download-dir`, absolute: where a unit's source is downloaded. */
+	downloadDir: string;
+	/** `--feature`: the feature flags set, by name, each value as written. */
+	featureFlags: Map<string, string>;
+	/** `--auth-provider-cmd`: the command that supplies credentials; undefined when it is not given. */
+	authProviderCmd?: string;
+}
+
 export interface ConfigEvaluatorOptions {
 	environmentVariables: Record<string, string>;
 	terraformCommand?: string;
 	terraformCliArgs?: string[];
 	experiments?: string[];
+	/** What the flags of `run` ask for; undefined where nothing reads them, as in an editor. */
+	runSettings?: RunSettings;
 	workspaceTrusted?: boolean;
 	/**
 	 * Directories outside the workspace root a configuration may still read.
@@ -1396,6 +1412,7 @@ export class ConfigEvaluator {
 			},
 			terraformCommand: this.options.terraformCommand,
 			terraformCliArgs: this.options.terraformCliArgs,
+			terragruntSource: this.options.runSettings?.source ?? '',
 			experiments: this.options.experiments,
 			workspaceTrusted: this.options.workspaceTrusted === true,
 			workspaceRoot: scope.workspaceRoot,

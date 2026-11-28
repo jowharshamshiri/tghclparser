@@ -2,7 +2,7 @@ import { expect } from 'chai';
 import fs from 'node:fs';
 import path from 'node:path';
 
-import { cleanPath, filterFiles, FilterRequiresDiscoveryError, FilterSyntaxError, parseFilter } from '../src/terragrunt-filter';
+import { cleanPath, filterFiles, FilterRequiresDiscoveryError, FilterSyntaxError, parseFilter, parseFilterQueries } from '../src/terragrunt-filter';
 
 // What a filter selects is taken from the Terragrunt binary: tests/fixtures/format-reference/filters-reference.json
 // holds, for generated filter queries, whether `terragrunt hcl format --check` failed and which files it named.
@@ -89,5 +89,73 @@ describe('Terragrunt filters over files', () => {
 		expect(cleanPath('../../a')).to.equal('../../a');
 		expect(cleanPath('/../a')).to.equal('/a');
 		expect(cleanPath('a/..')).to.equal('.');
+	});
+
+	it('describes the queries that are not filters as Terragrunt v1.2.2\'s diagnostic does', () => {
+		// What Terragrunt v1.2.2's render printed, without its log prefix, for a .terragrunt-filters file of these lines.
+		const queries = ['foo^', '^foo', 'a...^', '{abc', '[main...]', ']', 'name=', '| a', '$', 'a...', './ok', 'x}'];
+		expect(() => parseFilterQueries(queries)).to.throw([
+			'Filter parsing error: Unexpected token',
+			' --> --filter \'foo^\'',
+			'',
+			'     foo^',
+			'        ^ Unexpected \'^\' after expression',
+			'',
+			'  hint: Git-based expressions require surrounding references with \'[]\'. Did you mean \'[foo^]\'?',
+			'',
+			'Filter parsing error: Unexpected token',
+			' --> --filter[2] \'a...^\'',
+			'',
+			'     a...^',
+			'         ^ Unexpected \'^\' after expression',
+			'',
+			'  hint: The \'^\' operator excludes the target from graph results when used on the left side of the expression. Did you mean \'^a...\'?',
+			'',
+			'Filter parsing error: Unclosed path expression',
+			' --> --filter[3] \'{abc\'',
+			'',
+			'     {abc',
+			'     ^ This braced path expression is missing a closing \'}\'',
+			'',
+			'  hint: Explicit path expressions require surrounding paths with \'{}\'. Did you mean \'{abc}\'?',
+			'',
+			'Filter parsing error: Missing Git reference',
+			' --> --filter[4] \'[main...]\'',
+			'',
+			'     [main...]',
+			'             ^ Expected second Git reference after \'...\'',
+			'',
+			'  hint: Git filters with \'...\' require a reference on each side. e.g. \'[main...HEAD]\'',
+			'',
+			'Filter parsing error: Unexpected token',
+			' --> --filter[5] \']\'',
+			'',
+			'     ]',
+			'     ^ Unexpected \']\'',
+			'',
+			'  hint: Unexpected \']\' without matching \'[\'. Git-based expressions use square brackets. e.g. \'[main...HEAD]\'',
+			'',
+			'Filter parsing error: Attribute expression missing value',
+			' --> --filter[6] \'name=\'',
+			'',
+			'     name=',
+			'          ^ Attribute expressions require a value after \'=\'',
+			'',
+			'Filter parsing error: Unexpected token',
+			' --> --filter[7] \'| a\'',
+			'',
+			'     | a',
+			'     ^ Missing left-hand side of \'|\' operator',
+			'',
+			'Filter parsing error: Unexpected token',
+			' --> --filter[11] \'x}\'',
+			'',
+			'     x}',
+			'      ^ Unexpected \'}\' after expression',
+			'',
+			'  hint: Unexpected \'}\' without matching \'{\'. Explicit path expressions use braces. e.g. \'{./my path}\'',
+			''
+		].join('\n'));
+		expect(parseFilterQueries(['^foo', '$', 'a...', './ok']).map(filter => filter.query)).to.deep.equal(['^foo', '$', 'a...', './ok']);
 	});
 });

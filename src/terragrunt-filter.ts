@@ -33,19 +33,47 @@ export interface Filter {
 	query: string;
 }
 
+/** The kinds of problem Terragrunt's filter parser tells apart, which decide the hint its diagnostic gives. */
+export type FilterErrorCode =
+	| 'unknown' | 'unexpected-token' | 'unexpected-eof' | 'illegal-token' | 'missing-closing-bracket' | 'missing-closing-brace'
+	| 'missing-git-ref' | 'empty-git-filter' | 'empty-expression' | 'missing-operand' | 'invalid-glob';
+
+/** Where in a query a problem is, and with which token, as Terragrunt's filter parser reports it. */
+interface ProblemPlace {
+	code: FilterErrorCode;
+	/** The byte offset the caret points at: the token, or the bracket a token was expected to close. */
+	position: number;
+	/** The token the parser was at, as UTF-8 bytes held one to a character. */
+	token: string;
+	/** The byte offset of that token. */
+	tokenPosition: number;
+}
+
 /** A query that is not a valid filter. The message says what is wrong with it. */
 export class FilterSyntaxError extends Error {
+	readonly code: FilterErrorCode;
+	/** The byte offset in the query the problem is at, where the caret points. */
+	readonly position: number;
+	/** The token the parser was at, as written. */
+	readonly token: string;
+	/** The byte offset of that token. */
+	readonly tokenPosition: number;
+
 	/**
 	 * Creates the error.
 	 *
 	 * @param query the query.
 	 * @param title the kind of problem.
 	 * @param detail what is wrong.
-	 * @param position the byte offset in the query the problem is at.
+	 * @param place where it is.
 	 */
-	constructor(readonly query: string, readonly title: string, readonly detail: string, readonly position: number) {
+	constructor(readonly query: string, readonly title: string, readonly detail: string, place: ProblemPlace) {
 		super(`Filter "${query}" is not valid: ${title}: ${detail}`);
 		this.name = 'FilterSyntaxError';
+		this.code = place.code;
+		this.position = place.position;
+		this.token = fromBytes(place.token);
+		this.tokenPosition = place.tokenPosition;
 	}
 }
 
@@ -187,7 +215,7 @@ class Lexer {
 
 /** The parser found a problem; carries the position and words until the query is known. */
 class ParseProblem extends Error {
-	constructor(readonly title: string, readonly detail: string, readonly position: number) {
+	constructor(readonly title: string, readonly detail: string, readonly place: ProblemPlace) {
 		super(detail);
 	}
 }
@@ -221,13 +249,21 @@ class Parser {
 		return this.peek.type;
 	}
 
-	private fail(title: string, detail: string, position = this.current.position): never {
-		throw new ParseProblem(title, detail, position);
+	/**
+	 * Stops at a problem, at the current token.
+	 *
+	 * @param code the kind of problem.
+	 * @param title its title.
+	 * @param detail what is wrong.
+	 * @param position where the caret points, when not at the current token: the bracket left unclosed.
+	 */
+	private fail(code: FilterErrorCode, title: string, detail: string, position = this.current.position): never {
+		throw new ParseProblem(title, detail, { code, position, token: this.current.literal, tokenPosition: this.current.position });
 	}
 
 	parse(): FilterExpression {
 		const expression = this.parseExpression(false);
-		if (this.type() !== 'EOF') this.fail('Unexpected token', `Unexpected '${fromBytes(this.current.literal)}' after expression`);
+		if (this.type() !== 'EOF') this.fail('unexpected-token', 'Unexpected token', `Unexpected '${fromBytes(this.current.literal)}' after expression`);
 		return expression;
 	}
 
@@ -269,16 +305,16 @@ class Parser {
 				this.advance();
 				break;
 			case 'ILLEGAL':
-				this.fail('Illegal token', `Unrecognized character '${fromBytes(this.current.literal)}'`);
+				this.fail('illegal-token', 'Illegal token', `Unrecognized character '${fromBytes(this.current.literal)}'`);
 			// eslint-disable-next-line no-fallthrough -- fail() never returns
 			case 'EOF':
-				this.fail('Unexpected end of input', 'Expression is incomplete');
+				this.fail('unexpected-eof', 'Unexpected end of input', 'Expression is incomplete');
 			// eslint-disable-next-line no-fallthrough -- fail() never returns
 			case '|':
-				this.fail('Unexpected token', 'Missing left-hand side of \'|\' operator');
+				this.fail('unexpected-token', 'Unexpected token', 'Missing left-hand side of \'|\' operator');
 			// eslint-disable-next-line no-fallthrough -- fail() never returns
 			default:
-				this.fail('Unexpected token', `Unexpected '${fromBytes(this.current.literal)}'`);
+				this.fail('unexpected-token', 'Unexpected token', `Unexpected '${fromBytes(this.current.literal)}'`);
 		}
 
 		const dependencies = this.parseDependencySuffix();
@@ -294,7 +330,7 @@ class Parser {
 				right = this.parseExpression(true);
 			} catch (error) {
 				if (!(error instanceof ParseProblem)) throw error;
-				this.fail('Unexpected end of input', 'Missing right-hand side of \'|\' operator');
+				this.fail('missing-operand', 'Unexpected end of input', 'Missing right-hand side of \'|\' operator');
 			}
 			left = { kind: 'intersection', left, right };
 		}
@@ -305,7 +341,7 @@ class Parser {
 	private parseDependentPrefix(): GraphBound {
 		if (this.type() === '(') {
 			const boundary = this.parseBoundary();
-			if (this.type() !== '...') this.fail('Invalid boundary operand', 'A graph boundary \'(dir)\' must be followed by \'...\'');
+			if (this.type() !== '...') this.fail('unexpected-token', 'Invalid boundary operand', 'A graph boundary \'(dir)\' must be followed by \'...\'');
 			this.advance();
 			return { include: true, boundary, depth: 0 };
 		}
@@ -339,13 +375,13 @@ class Parser {
 	private parseBoundary(): string {
 		const open = this.current.position;
 		this.advance();
-		if (this.type() === ')') this.fail('Empty boundary', 'A graph boundary \'()\' cannot be empty');
+		if (this.type() === ')') this.fail('empty-expression', 'Empty boundary', 'A graph boundary \'()\' cannot be empty');
 		let directory = '';
 		while (this.type() !== ')' && this.type() !== 'EOF') {
 			directory += this.current.literal;
 			this.advance();
 		}
-		if (this.type() !== ')') this.fail('Unclosed boundary', 'This graph boundary is missing a closing \')\'', open);
+		if (this.type() !== ')') this.fail('unexpected-token', 'Unclosed boundary', 'This graph boundary is missing a closing \')\'', open);
 		this.advance();
 		return fromBytes(directory);
 	}
@@ -362,7 +398,7 @@ class Parser {
 			inner = this.parseExpression(true);
 		} catch (error) {
 			if (!(error instanceof ParseProblem)) throw error;
-			this.fail('Unexpected end of input', 'Missing target expression for \'!\' operator');
+			this.fail('missing-operand', 'Unexpected end of input', 'Missing target expression for \'!\' operator');
 		}
 		return negations % 2 === 0 ? inner : { kind: 'negation', right: inner };
 	}
@@ -371,13 +407,13 @@ class Parser {
 	private parseBracedPath(): FilterExpression {
 		const open = this.current.position;
 		this.advance();
-		if (this.type() === '}') this.fail('Empty path expression', 'Braced path expression cannot be empty');
+		if (this.type() === '}') this.fail('empty-expression', 'Empty path expression', 'Braced path expression cannot be empty');
 		let value = '';
 		while (this.type() !== '}' && this.type() !== 'EOF') {
 			value += this.current.literal;
 			this.advance();
 		}
-		if (this.type() !== '}') this.fail('Unclosed path expression', 'This braced path expression is missing a closing \'}\'', open);
+		if (this.type() !== '}') this.fail('missing-closing-brace', 'Unclosed path expression', 'This braced path expression is missing a closing \'}\'', open);
 		this.advance();
 		return this.pathFilter(value);
 	}
@@ -388,7 +424,7 @@ class Parser {
 		this.advance();
 		this.advance();
 		if (this.type() !== 'IDENT' && this.type() !== 'PATH') {
-			this.fail('Attribute expression missing value', 'Attribute expressions require a value after \'=\'');
+			this.fail('unexpected-token', 'Attribute expression missing value', 'Attribute expressions require a value after \'=\'');
 		}
 		const value = this.current.literal;
 		this.advance();
@@ -399,7 +435,7 @@ class Parser {
 	private parseGitFilter(): FilterExpression {
 		const open = this.current.position;
 		this.advance();
-		if (this.type() === ']') this.fail('Empty Git filter', 'Git filter expression cannot be empty');
+		if (this.type() === ']') this.fail('empty-git-filter', 'Empty Git filter', 'Git filter expression cannot be empty');
 		let from = '';
 		let any = false;
 		while (this.type() !== ']' && this.type() !== '...' && this.type() !== 'EOF') {
@@ -407,7 +443,7 @@ class Parser {
 			any = true;
 			this.advance();
 		}
-		if (!any) this.fail('Missing Git reference', 'Expected Git reference in filter');
+		if (!any) this.fail('missing-git-ref', 'Missing Git reference', 'Expected Git reference in filter');
 		if (this.type() === '...') {
 			this.advance();
 			let to = '';
@@ -417,12 +453,12 @@ class Parser {
 				anyTo = true;
 				this.advance();
 			}
-			if (!anyTo) this.fail('Missing Git reference', 'Expected second Git reference after \'...\'');
-			if (this.type() !== ']') this.fail('Unclosed Git filter expression', 'This Git-based expression is missing a closing \']\'', open);
+			if (!anyTo) this.fail('missing-git-ref', 'Missing Git reference', 'Expected second Git reference after \'...\'');
+			if (this.type() !== ']') this.fail('missing-closing-bracket', 'Unclosed Git filter expression', 'This Git-based expression is missing a closing \']\'', open);
 			this.advance();
 			return { kind: 'git', from: fromBytes(from), to: fromBytes(to) };
 		}
-		if (this.type() !== ']') this.fail('Unclosed Git filter expression', 'This Git-based expression is missing a closing \']\'', open);
+		if (this.type() !== ']') this.fail('missing-closing-bracket', 'Unclosed Git filter expression', 'This Git-based expression is missing a closing \']\'', open);
 		this.advance();
 		return { kind: 'git', from: fromBytes(from), to: 'HEAD' };
 	}
@@ -438,7 +474,7 @@ class Parser {
 		try {
 			return { kind: 'path', value, glob: compileGlob(cleanPath(value)) };
 		} catch (error) {
-			this.fail('Invalid glob pattern', `Invalid glob pattern '${value}': ${(error as Error).message}`);
+			this.fail('invalid-glob', 'Invalid glob pattern', `Invalid glob pattern '${value}': ${(error as Error).message}`);
 		}
 	}
 
@@ -456,7 +492,7 @@ class Parser {
 			try {
 				compileGlob(key === 'reading' ? cleanPath(value) : value);
 			} catch (error) {
-				this.fail('Invalid glob pattern', `Invalid glob pattern in ${described}: ${(error as Error).message}`);
+				this.fail('invalid-glob', 'Invalid glob pattern', `Invalid glob pattern in ${described}: ${(error as Error).message}`);
 			}
 		}
 		return { kind: 'attribute', key, value };
@@ -532,7 +568,120 @@ export function parseFilter(query: string): Filter {
 		return { expression: new Parser(Buffer.from(query, 'utf8').toString('latin1')).parse(), query };
 	} catch (error) {
 		if (!(error instanceof ParseProblem)) throw error;
-		throw new FilterSyntaxError(query, error.title, error.detail, error.position);
+		throw new FilterSyntaxError(query, error.title, error.detail, error.place);
+	}
+}
+
+/**
+ * The hint Terragrunt's diagnostic gives for a problem, if any.
+ *
+ * @param error the problem.
+ * @returns the hint, or the empty string for none.
+ */
+function filterHint(error: FilterSyntaxError): string {
+	const { query, token, tokenPosition } = error;
+	const bytes = Buffer.from(query, 'utf8');
+	switch (error.code) {
+		case 'unexpected-token': {
+			switch (token) {
+				case '^': {
+					if (tokenPosition === 0) return 'The \'^\' operator excludes the target from graph results. e.g. \'^foo...\' selects foo\'s dependents but not foo itself.';
+					const before = bytes.subarray(0, tokenPosition).toString('utf8').trim();
+					if (before.endsWith('...')) {
+						return `The '^' operator excludes the target from graph results when used on the left side of the expression. Did you mean '^${before.slice(0, -3)}...'?`;
+					}
+					const parts = before.split(/[ \t|!={}[\]]/).filter(part => part !== '');
+					if (parts.length > 0) return `Git-based expressions require surrounding references with '[]'. Did you mean '[${parts[parts.length - 1]}^]'?`;
+					return 'The \'^\' operator must be used in either a graph-based or Git-based expression. e.g. \'...^foo...\' or \'[HEAD^]\'';
+				}
+				case '|': return '';
+				case '=': return 'The equals sign is used for attribute filters. e.g. \'name=foo\'';
+				case ']': return 'Unexpected \']\' without matching \'[\'. Git-based expressions use square brackets. e.g. \'[main...HEAD]\'';
+				case '}': return 'Unexpected \'}\' without matching \'{\'. Explicit path expressions use braces. e.g. \'{./my path}\'';
+				case '...': return 'The \'...\' operator must be used in either a graph-based or Git-based expression. e.g. \'...foo...\' or \'[main...HEAD]\'';
+			}
+			return token.startsWith('.') || token.startsWith('/') ? 'Path expressions should start with \'./\' for relative or \'/\' for absolute paths.' : '';
+		}
+		case 'missing-closing-bracket': {
+			const open = query.indexOf('[');
+			return open < 0
+				? 'Git-based expressions require surrounding references with \'[]\'. e.g. \'[main...HEAD]\''
+				: `Git-based expressions require surrounding references with '[]'. Did you mean '[${query.slice(open + 1)}]'?`;
+		}
+		case 'missing-closing-brace': {
+			const open = query.indexOf('{');
+			return open < 0
+				? 'Explicit path expressions require surrounding paths with \'{}\'. e.g. \'{path/with spaces}\''
+				: `Explicit path expressions require surrounding paths with '{}'. Did you mean '{${query.slice(open + 1)}}'?`;
+		}
+		case 'missing-git-ref': return 'Git filters with \'...\' require a reference on each side. e.g. \'[main...HEAD]\'';
+		case 'unexpected-eof': {
+			const trimmed = query.trim();
+			if (trimmed.endsWith('...')) return 'The \'...\' operator must be used in either a graph-based or Git-based expression. e.g. \'...foo...\' or \'[main...HEAD]\'';
+			if (trimmed.endsWith('^')) return 'The \'^\' operator must be used in either a graph-based or Git-based expression. e.g. \'...^foo...\' or \'[HEAD^]\'';
+			return 'The expression is incomplete. Make sure all brackets are closed and operators have operands.';
+		}
+		case 'illegal-token': return 'This character is not recognized. Valid operators: | (union), ! (negation), = (attribute)';
+		default: return '';
+	}
+}
+
+/**
+ * Describes a query that is not a valid filter as Terragrunt's diagnostic does, without colour: the problem, the query
+ * with a caret under where it is, and a hint where Terragrunt has one.
+ *
+ * @param error the problem.
+ * @param index the query's place among those parsed together, which names every query after the first.
+ * @returns the diagnostic, ending in a newline.
+ */
+export function filterDiagnostic(error: FilterSyntaxError, index: number): string {
+	const lines = [
+		`Filter parsing error: ${error.title}`,
+		` --> --filter${index > 0 ? `[${index}]` : ''} '${error.query}'`,
+		'',
+		`     ${error.query}`,
+		`     ${' '.repeat(error.position)}^ ${error.detail}`
+	];
+	const hint = filterHint(error);
+	if (hint !== '') lines.push('', `  hint: ${hint}`);
+	return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Parses filter queries read together, as Terragrunt's ParseFilterQueries does.
+ *
+ * @param queries the queries.
+ * @returns the filters.
+ * @throws Error with a diagnostic for each query that is not a valid filter, one after another.
+ */
+export function parseFilterQueries(queries: string[]): Filter[] {
+	const filters: Filter[] = [];
+	const diagnostics: string[] = [];
+	queries.forEach((query, index) => {
+		try {
+			filters.push(parseFilter(query));
+		} catch (error) {
+			if (!(error instanceof FilterSyntaxError)) throw error;
+			diagnostics.push(filterDiagnostic(error, index));
+		}
+	});
+	if (diagnostics.length > 0) throw new Error(diagnostics.join('\n'));
+	return filters;
+}
+
+/**
+ * Checks a path given to a flag that filters by it, as Terragrunt's NewPathFilter, and NewAttributeExpression for a
+ * `reading` attribute, check one: the path, with the system's separators as slashes and cleaned, must compile as a glob.
+ *
+ * @param value the path.
+ * @returns why the pattern does not compile, or undefined when it does.
+ */
+export function pathGlobProblem(value: string): string | undefined {
+	try {
+		compileGlob(cleanPath(process.platform === 'win32' ? value.replace(/\\/g, '/') : value));
+		return undefined;
+	} catch (error) {
+		return (error as Error).message;
 	}
 }
 
