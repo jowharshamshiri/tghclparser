@@ -142,10 +142,10 @@ To see what a configuration actually evaluates to — after `include` merging, `
 
 ```sh
 tghclp render --working-dir ./infrastructure/app
-tghclp render --json --working-dir ./infrastructure/app --config root.hcl
+tghclp render --json --working-dir ./infrastructure/app --config ./infrastructure/app/terragrunt.hcl
 ```
 
-Render prints HCL, as `terragrunt render` writes it, unless JSON is asked for with `--json` or `--format json`; `--json` wins over `--format hcl`. HCL lists the blocks in Terragrunt's fixed order and writes each value as a constant; the locals and generate blocks, which Terragrunt writes in an order that changes from run to run, are written in the order of their names. `--config` selects the configuration filename, which defaults to `terragrunt.hcl.json` when present and otherwise `terragrunt.hcl`, and must sit inside the working directory. A `.hcl.json` configuration is decoded as Terragrunt decodes it rather than evaluated.
+Render prints HCL, as `terragrunt render` writes it, unless JSON is asked for with `--json` or `--format json`; `--json` wins over `--format hcl`. HCL lists the blocks in Terragrunt's fixed order and writes each value as a constant; the locals and generate blocks, which Terragrunt writes in an order that changes from run to run, are written in the order of their names. `--config` names the configuration file, as Terragrunt does: a relative path is read from the current directory, not from `--working-dir`, and the file may lie anywhere. Without it, render reads the working directory's `terragrunt.hcl.json` when present and otherwise its `terragrunt.hcl`. A missing file fails with Terragrunt's message, naming the path as given. A `.hcl.json` configuration is decoded as Terragrunt decodes it rather than evaluated.
 
 Render takes Terragrunt's global flags after the command, `--no-color`, `--non-interactive`, `--log-level` and the rest, and reads each from its `TG_` environment variable, or its deprecated `TERRAGRUNT_` one with a warning, as Terragrunt does; values Terragrunt refuses are refused. With `--no-color`, `get_terraform_cli_args()` gives `["render", "-no-color"]`, as in Terragrunt. `--write`, `--out`, `--with-metadata`, `--all`, and arguments meant for OpenTofu are refused rather than ignored.
 

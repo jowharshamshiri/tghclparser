@@ -19,6 +19,7 @@ import type { FunctionDefinition } from './model';
 import { ambientCredentials } from './credentials';
 import { isArchiveSource } from './module-source';
 import { isLocalSource, splitModuleSource } from './module-variables';
+import { goQuoted } from './go-quote';
 import { formatHcl } from './hcl-format';
 import { HclSyntaxError } from './hcl-syntax';
 import { ParsedDocument } from './ParsedDocument';
@@ -212,8 +213,8 @@ function renderUsage(): string {
 		'  --json                Print the configuration as JSON; equivalent to --format=json, and wins over',
 		'                        --format=hcl',
 		'  --working-dir <path>  Directory containing the configuration (default: current directory)',
-		'  --config <file>       Configuration filename (default: terragrunt.hcl.json when present, else',
-		'                        terragrunt.hcl)',
+		'  --config <file>       Configuration file, a relative path read from the current directory (default:',
+		'                        the working directory\'s terragrunt.hcl.json when present, else its terragrunt.hcl)',
 		'  --help                Show this help'
 	].join('\n');
 }
@@ -1680,6 +1681,46 @@ const RENDER_FLAGS: CommandFlagTable = {
 	}
 };
 
+/**
+ * Names the configuration `render` reads as Terragrunt does. A `--config` path is kept as given, cleaned as Go's
+ * filepath.Clean does, so a relative one names a file in the current directory whatever `--working-dir` says, and it
+ * may lie outside the working directory; without one, or with an empty one, the working directory's
+ * `terragrunt.hcl.json` is read when present, else its `terragrunt.hcl`.
+ *
+ * @param given the `--config` value, undefined when it is not given.
+ * @param workingDir the working directory, absolute.
+ * @returns the path, relative to the current directory when the one given is relative.
+ * @throws Error in Terragrunt's words when nothing is at the path, or it is a directory.
+ */
+async function renderConfigPath(given: string | undefined, workingDir: string): Promise<string> {
+	const configPath = given === undefined || given === ''
+		? path.join(workingDir, await pathExists(path.join(workingDir, 'terragrunt.hcl.json')) ? 'terragrunt.hcl.json' : 'terragrunt.hcl')
+		: goCleanPath(given);
+	let stat: fsSync.Stats;
+	try {
+		stat = await fs.stat(configPath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+		throw new Error(`You attempted to run terragrunt in a folder that does not contain a terragrunt.hcl file. Please add a terragrunt.hcl file and try again.\n\nPath: ${goQuoted(configPath)}`);
+	}
+	if (stat.isDirectory()) throw new Error(`read ${configPath}: is a directory`);
+	return configPath;
+}
+
+/**
+ * Shortens a filesystem path without looking at the filesystem, as Go's filepath.Clean does: repeated separators and
+ * `.` elements go, `..` removes the element before it, and a trailing separator goes.
+ *
+ * @param target the path.
+ * @returns the cleaned path, `.` for an empty one.
+ */
+function goCleanPath(target: string): string {
+	const normalized = path.normalize(target);
+	const root = path.parse(normalized).root;
+	const trimmed = normalized.length > root.length ? normalized.replace(/[\\/]+$/u, '') : normalized;
+	return trimmed === '' ? '.' : trimmed;
+}
+
 /** The switches of `terragrunt render` that tghclp does not carry out, refused when turned on rather than ignored. */
 const RENDER_UNSUPPORTED_SWITCHES = ['write', 'with-metadata', 'disable-dependent-modules', 'all'];
 
@@ -1724,16 +1765,11 @@ async function renderConfig(argv: string[]): Promise<number> {
 	// --json sets the format whatever value it is given, after --format, as Terragrunt's flag action does.
 	const json = given('json') || format === 'json';
 	const workingDir = path.resolve(valuesOf('working-dir')[0] ?? process.cwd());
-	let configName = valuesOf('config')[0];
-	// Terragrunt looks for its JSON configuration first.
-	configName ??= await pathExists(path.join(workingDir, 'terragrunt.hcl.json')) ? 'terragrunt.hcl.json' : 'terragrunt.hcl';
-	const configPath = path.resolve(workingDir, configName);
+	const configPath = await renderConfigPath(valuesOf('config')[0], workingDir);
 	const root = await fs.realpath(workingDir);
 	const realConfig = await fs.realpath(configPath);
-	const relative = path.relative(root, realConfig);
-	if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Render configuration is outside the working directory: ${configPath}`);
 	const content = await fs.readFile(realConfig, 'utf8');
-	if (realConfig.endsWith('.json')) {
+	if (configPath.endsWith('.json')) {
 		const parsed: unknown = parseJsonDocument(content);
 		validateJSONShape(parsed, path.basename(realConfig));
 		const config = await decodeJsonConfig(parsed, realConfig);

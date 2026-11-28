@@ -184,7 +184,7 @@ describe('CLI configuration discovery', function () {
 			+ '"extra_arguments":{},"include_in_copy":null,"source":"./module"},"terraform_binary":"","terraform_version_constraint":"",'
 			+ '"terragrunt_version_constraint":""}\n';
 		for (const args of [['--config', 'terragrunt.hcl.json'], []]) {
-			const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', root, ...args], {encoding: 'utf8'});
+			const result = spawnSync(process.execPath, [cli, 'render', '--json', '--working-dir', root, ...args], {encoding: 'utf8', cwd: root});
 			expect(result.status).to.equal(0, result.stderr);
 			expect(result.stdout).to.equal(expected);
 		}
@@ -192,6 +192,44 @@ describe('CLI configuration discovery', function () {
 		const hcl = spawnSync(process.execPath, [cli, 'render', '--working-dir', root], {encoding: 'utf8'});
 		expect(hcl.status).to.equal(0, hcl.stderr);
 		expect(hcl.stdout).to.equal('terraform {\n  source = "./module"\n}\ninputs = {\n  region = "eu-west-1"\n}\n');
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reads a relative --config from the current directory, not --working-dir, as Terragrunt v1.2.2 does', async function () {
+		// Seven renders, each a process of its own.
+		this.timeout(30000);
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-render-config-')));
+		await fs.mkdir(path.join(root, 'sub', 'unit'), {recursive: true});
+		await fs.writeFile(path.join(root, 'sub', 'unit', 'terragrunt.hcl'), 'inputs = {\n  a = 1\n}\n');
+		await fs.writeFile(path.join(root, 'other.hcl'), 'inputs = {\n  b = 2\n}\n');
+		const cli = path.resolve('dist/cli.cjs');
+		const render = (...args: string[]) => spawnSync(process.execPath, [cli, 'render', '--working-dir', 'sub/unit', ...args], {encoding: 'utf8', cwd: root});
+		const notFound = (shown: string) => 'You attempted to run terragrunt in a folder that does not contain a terragrunt.hcl file. '
+			+ `Please add a terragrunt.hcl file and try again.\n\nPath: ${JSON.stringify(shown)}\n`;
+		// What Terragrunt v1.2.2 prints for each, run from root.
+		const named = render('--config', 'sub/unit/terragrunt.hcl');
+		expect(named.status).to.equal(0, named.stderr);
+		expect(named.stdout).to.equal('inputs = {\n  a = 1\n}\n');
+		const outside = render('--config', 'other.hcl');
+		expect(outside.status).to.equal(0, outside.stderr);
+		expect(outside.stdout).to.equal('inputs = {\n  b = 2\n}\n');
+		const missing = render('--config', 'terragrunt.hcl');
+		expect(missing.status).to.equal(1);
+		expect(missing.stdout).to.equal('');
+		expect(missing.stderr).to.equal(notFound('terragrunt.hcl'));
+		const unclean = render('--config', './sub/unit/../unit/nope.hcl');
+		expect(unclean.status).to.equal(1);
+		expect(unclean.stderr).to.equal(notFound(path.join('sub', 'unit', 'nope.hcl')));
+		const absolute = render('--config', path.join(root, 'nope.hcl'));
+		expect(absolute.status).to.equal(1);
+		expect(absolute.stderr).to.equal(notFound(path.join(root, 'nope.hcl')));
+		const directory = render('--config', 'sub/unit/');
+		expect(directory.status).to.equal(1);
+		expect(directory.stderr).to.equal(`read ${path.join('sub', 'unit')}: is a directory\n`);
+		// An empty --config= is no --config: the working directory's terragrunt.hcl.
+		const empty = render('--config=');
+		expect(empty.status).to.equal(0, empty.stderr);
+		expect(empty.stdout).to.equal('inputs = {\n  a = 1\n}\n');
 		await fs.rm(root, {recursive: true, force: true});
 	});
 
