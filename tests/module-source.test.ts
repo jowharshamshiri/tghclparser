@@ -47,32 +47,30 @@ describe('module source classification', () => {
 		expect(classifyModuleSource('file:///abs/app')).to.include({ kind: 'local', path: 'file:///abs/app' });
 	});
 
-	it('does not fetch authored git sources yet, but classifies registry download locations as git', () => {
-		const authored = classifyModuleSource('git::https://gitlab.com/org/repo.git//modules/app?ref=v1.2.0');
-		expect(authored).to.deep.equal({ kind: 'other', getter: 'git', reason: 'git sources are not fetched by the language service yet' });
-		expect(classifyModuleSource('git::https://gitlab.com/org/repo.git//modules/app?ref=v1.2.0', { origin: 'registry' })).to.deep.equal({
+	it('classifies a git source', () => {
+		expect(classifyModuleSource('git::https://gitlab.com/org/repo.git//modules/app?ref=v1.2.0')).to.deep.equal({
 			kind: 'git', url: 'https://gitlab.com/org/repo.git', host: 'gitlab.com', scheme: 'https', ref: 'v1.2.0', depth: undefined,
 			subdirectory: 'modules/app', ignoredParameters: []
 		});
 	});
 
 	it('rewrites scp-like and shorthand git forms and keeps userinfo for git', () => {
-		const registry = { origin: 'registry' as const };
-		expect(classifyModuleSource('git::git@github.com:org/repo.git?ref=abc', registry)).to.include({ url: 'ssh://git@github.com/org/repo.git', host: 'github.com', scheme: 'ssh', ref: 'abc' });
-		expect(classifyModuleSource('github.com/org/repo//sub', registry)).to.include({ url: 'https://github.com/org/repo.git', host: 'github.com', subdirectory: 'sub' });
-		expect(classifyModuleSource('git::https://user:pw@host.example/org/repo.git', registry)).to.include({ url: 'https://user:pw@host.example/org/repo.git', host: 'host.example' });
-		expect(classifyModuleSource('git::file:///tmp/repo//mod?ref=v1&depth=2&sshkey=abc', registry)).to.deep.include({ scheme: 'file', host: '', depth: 2, ignoredParameters: ['sshkey'] });
-		expect(classifyModuleSource('git::https://host.example/repo?depth=zero', registry)).to.include({ depth: undefined });
-		expect(classifyModuleSource('git::ftp://host.example/repo', registry)).to.deep.include({ kind: 'other', getter: 'git' });
+		expect(classifyModuleSource('git::git@github.com:org/repo.git?ref=abc')).to.include({ url: 'ssh://git@github.com/org/repo.git', host: 'github.com', scheme: 'ssh', ref: 'abc' });
+		expect(classifyModuleSource('git@gitlab.com:org/repo.git//modules/app?ref=v1')).to.include({ kind: 'git', url: 'ssh://git@gitlab.com/org/repo.git', host: 'gitlab.com', subdirectory: 'modules/app' });
+		expect(classifyModuleSource('github.com/org/repo//sub')).to.include({ url: 'https://github.com/org/repo.git', host: 'github.com', subdirectory: 'sub' });
+		expect(classifyModuleSource('git::https://user:pw@host.example/org/repo.git')).to.include({ url: 'https://user:pw@host.example/org/repo.git', host: 'host.example' });
+		expect(classifyModuleSource('git::file:///tmp/repo//mod?ref=v1&depth=2&sshkey=abc')).to.deep.include({ scheme: 'file', host: '', depth: 2, ignoredParameters: ['sshkey'] });
+		expect(classifyModuleSource('git::https://host.example/repo?depth=zero')).to.include({ depth: undefined });
+		expect(classifyModuleSource('git::ftp://host.example/repo')).to.deep.include({ kind: 'other', getter: 'git' });
 	});
 
 	it('refuses a ref git would read as an option', () => {
-		expect(classifyModuleSource('git::https://host.example/repo.git?ref=--upload-pack=touch%20pwned', { origin: 'registry' })).to.deep.equal({
+		expect(classifyModuleSource('git::https://host.example/repo.git?ref=--upload-pack=touch%20pwned')).to.deep.equal({
 			kind: 'other',
 			getter: 'malformed',
 			reason: 'ref "--upload-pack=touch pwned" must not start with a dash'
 		});
-		expect(classifyModuleSource('git::https://host.example/repo.git?ref=v1-0', { origin: 'registry' })).to.include({ kind: 'git', ref: 'v1-0' });
+		expect(classifyModuleSource('git::https://host.example/repo.git?ref=v1-0')).to.include({ kind: 'git', ref: 'v1-0' });
 	});
 
 	it('names every other getter and archive as not fetched', () => {
@@ -80,9 +78,9 @@ describe('module source classification', () => {
 		expect(classifyModuleSource('s3::https://s3.amazonaws.com/bucket/module.zip')).to.deep.include({ kind: 'other', getter: 's3' });
 		expect(classifyModuleSource('https://host.example/module.zip//sub')).to.deep.include({ kind: 'other', getter: 'archive' });
 		expect(classifyModuleSource('https://host.example/module.tar.xz')).to.deep.include({ kind: 'other', getter: 'archive' });
-		expect(classifyModuleSource('https://archivist.terraform.io/v1/object/dmF1bHQ6djY6abc', { origin: 'registry' })).to.deep.include({ kind: 'other', getter: 'archive' });
-		expect(classifyModuleSource('https://gitlab.example/org/repo.git', { origin: 'registry' })).to.deep.include({ kind: 'other', getter: 'archive' });
-		expect(classifyModuleSource('https://github.com/org/repo', { origin: 'registry' })).to.deep.include({ kind: 'other', getter: 'archive' });
+		expect(classifyModuleSource('https://archivist.terraform.io/v1/object/dmF1bHQ6djY6abc')).to.deep.include({ kind: 'other', getter: 'archive' });
+		expect(classifyModuleSource('https://gitlab.example/org/repo.git')).to.deep.include({ kind: 'other', getter: 'archive' });
+		expect(classifyModuleSource('https://github.com/org/repo')).to.deep.include({ kind: 'other', getter: 'archive' });
 		expect(classifyModuleSource('something-odd')).to.deep.include({ kind: 'other', getter: 'unknown' });
 	});
 
@@ -115,13 +113,12 @@ describe('module source classification', () => {
 	});
 
 	it('derives one request key for every spelling of the same request', () => {
-		const registry = { origin: 'registry' as const };
 		const short = classifyModuleSource('tfr:///ns/name/aws?version=1.0');
 		const long = classifyModuleSource('tfr://registry.terraform.io/ns/name/aws?version=1.0');
 		if (short.kind !== 'registry' || long.kind !== 'registry') throw new Error('expected registry sources');
 		expect(requestKey(short)).to.equal(requestKey(long));
-		const plain = classifyModuleSource('git::https://host.example/repo.git?ref=v1', registry);
-		const withUser = classifyModuleSource('git::https://u:p@host.example/repo.git?ref=v1', registry);
+		const plain = classifyModuleSource('git::https://host.example/repo.git?ref=v1');
+		const withUser = classifyModuleSource('git::https://u:p@host.example/repo.git?ref=v1');
 		if (plain.kind !== 'git' || withUser.kind !== 'git') throw new Error('expected git sources');
 		expect(requestKey(plain)).to.equal(requestKey(withUser));
 		expect(requestKey(plain)).not.to.include('u:p');
