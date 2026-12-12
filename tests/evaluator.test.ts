@@ -647,12 +647,12 @@ describe('semantic configuration evaluation', () => {
 			{
 				message: 'Undefined local value "missing"',
 				filePath: configPath,
-				range: { start: { line: 4, character: 6 }, end: { line: 4, character: 19 } }
+				range: { start: { line: 4, character: 11 }, end: { line: 4, character: 19 } }
 			},
 			{
 				message: 'Missing attribute "z" on "a"',
 				filePath: configPath,
-				range: { start: { line: 5, character: 6 }, end: { line: 5, character: 15 } }
+				range: { start: { line: 5, character: 13 }, end: { line: 5, character: 15 } }
 			}
 		]);
 	});
@@ -674,7 +674,7 @@ describe('semantic configuration evaluation', () => {
 			{
 				message: 'Missing attribute "z" on "a"',
 				filePath: configPath,
-				range: { start: { line: 2, character: 6 }, end: { line: 2, character: 15 } }
+				range: { start: { line: 2, character: 13 }, end: { line: 2, character: 15 } }
 			}
 		]);
 	});
@@ -724,7 +724,7 @@ describe('semantic configuration evaluation', () => {
 				{
 					message: 'Undefined local value "missing"',
 					filePath: rootPath,
-					range: { start: { line: 1, character: 6 }, end: { line: 1, character: 19 } }
+					range: { start: { line: 1, character: 11 }, end: { line: 1, character: 19 } }
 				}
 			]);
 		} finally {
@@ -916,7 +916,7 @@ describe('semantic configuration evaluation', () => {
 				{
 					message: 'Undefined local value "absent"',
 					filePath: unitPath,
-					range: { start: { line: 7, character: 6 }, end: { line: 7, character: 18 } }
+					range: { start: { line: 7, character: 11 }, end: { line: 7, character: 18 } }
 				}
 			]);
 		} finally {

@@ -11,6 +11,23 @@ import {stackGenerate} from '../src/cli';
 import {spawn, spawnSync} from 'node:child_process';
 import {createServer} from 'node:http';
 
+/** A position in a validate finding's range, one-based. */
+interface FindingPosition {
+	line: number;
+	column: number;
+}
+
+/**
+ * A finding of `hcl validate --json` as its file, where it starts and ends, and what it says.
+ *
+ * @param finding the finding.
+ * @returns the file, the start and end as `line:column`, and the detail.
+ */
+function findingAt(finding: {range: {filename: string; start: FindingPosition; end: FindingPosition}; detail: string}): string[] {
+	const at = (position: FindingPosition) => `${position.line}:${position.column}`;
+	return [finding.range.filename, at(finding.range.start), at(finding.range.end), finding.detail];
+}
+
 describe('CLI configuration discovery', function () {
 	this.timeout(10000);
 	it('discovers units and stacks in stable relative order', async () => {
@@ -1284,6 +1301,70 @@ describe('CLI configuration discovery', function () {
 		expect(result.status).to.equal(0, result.stderr);
 		expect(await fs.readFile(path.join(made.root, 'ran'), 'utf8')).to.equal('plain\n');
 		await fs.rm(made.root, {recursive: true, force: true});
+	});
+
+	it('reports each fault found when validating where it is written, in the file the unit includes', async () => {
+		const cli = path.resolve('dist/cli.cjs');
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
+		await fs.mkdir(path.join(root, '.git'));
+		const parent = path.join(root, 'parent.hcl');
+		await fs.writeFile(parent, [
+			'locals {',
+			'  rules = { public = "open" }',
+			'}',
+			'inputs = {',
+			'  region = local.nope',
+			'  zone   = local.missing',
+			'  rule   = local.rules.plian',
+			'  deep   = local.rules.public.x.y',
+			'}',
+			''
+		].join('\n'));
+		const unitDir = path.join(root, 'live', 'app');
+		await fs.mkdir(unitDir, {recursive: true});
+		await fs.writeFile(path.join(unitDir, 'terragrunt.hcl'), 'include "root" {\n  path = find_in_parent_folders("parent.hcl")\n}\n');
+
+		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {cwd: root, encoding: 'utf8'});
+		expect(json.status).to.equal(1, json.stderr);
+		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
+			[parent, '5:17', '5:22', 'Undefined local value "nope"'],
+			[parent, '6:17', '6:25', 'Undefined local value "missing"'],
+			[parent, '7:23', '7:29', 'Missing attribute "plian" on "rules"'],
+			[parent, '8:30', '8:32', 'Cannot access "x" on value of type string']
+		]);
+
+		const text = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--working-dir', root], {cwd: root, encoding: 'utf8'});
+		expect(text.stderr).to.equal([
+			`${parent}: HCL validation error: Undefined local value "nope"`,
+			`${parent}: HCL validation error: Undefined local value "missing"`,
+			`${parent}: HCL validation error: Missing attribute "plian" on "rules"`,
+			`${parent}: HCL validation error: Cannot access "x" on value of type string`,
+			''
+		].join('\n'));
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('reports an undefined local read inside a locals block over the whole reference, and a missing attribute there at its step', async () => {
+		const cli = path.resolve('dist/cli.cjs');
+		const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclparser-validate-located-')));
+		await fs.mkdir(path.join(root, '.git'));
+		const unit = path.join(root, 'terragrunt.hcl');
+		await fs.writeFile(unit, [
+			'locals {',
+			'  rules = { public = "open" }',
+			'  a = local.missing_01.x',
+			'  b = local.rules.plian',
+			'}',
+			''
+		].join('\n'));
+
+		const json = spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', root], {cwd: root, encoding: 'utf8'});
+		expect(json.status).to.equal(1, json.stderr);
+		expect(JSON.parse(json.stdout).map(findingAt)).to.deep.equal([
+			[unit, '3:7', '3:25', 'Undefined local value "missing_01"'],
+			[unit, '4:18', '4:24', 'Missing attribute "plian" on "rules"']
+		]);
+		await fs.rm(root, {recursive: true, force: true});
 	});
 
 	it('reports a fault written beside a dependency output when validating', async () => {
