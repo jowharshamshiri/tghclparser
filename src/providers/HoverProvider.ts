@@ -5,7 +5,7 @@ import { MarkupKind } from 'vscode-languageserver-types';
 import { URI } from 'vscode-uri';
 
 import type { AttributeDefinition, BlockDefinition, FunctionDefinition, TokenType, ValueType } from '../model';
-import { plainStringMember, Token } from '../model';
+import { isMergeCall, plainStringMember, Token } from '../model';
 import { escapeMarkdownText, markdownCode, markdownFence } from '../markdown';
 import type { ModuleType } from '../module-variables';
 import { anyType, formatModuleType, summarizeModuleType, untrustedReason } from '../module-variables';
@@ -732,7 +732,8 @@ export class HoverProvider {
 
 	/**
 	 * The keys from the root `inputs` object down to this key, with `[]` standing for a list element, or undefined
-	 * when the token is not a key inside `inputs`. A key under a `merge(...)` call or other expression has no path.
+	 * when the token is not a key inside `inputs`. An object literal passed to a `merge(...)` call under an input key
+	 * has the path of the call; a key under any other expression, or under `inputs = merge(...)`, has no path.
 	 *
 	 * @param token the hovered token.
 	 * @returns the path, outermost key first, or undefined when the token is not an `inputs` key.
@@ -740,19 +741,22 @@ export class HoverProvider {
 	private inputsKeyPath(token: Token): string[] | undefined {
 		if (token.type !== 'attribute_identifier') return undefined;
 		const segments: string[] = [];
+		let previous: Token = token;
 		let current: Token | null = token.parent;
 		while (current) {
 			if (current.type === 'attribute') {
 				const name = current.children.find(child => child.type === 'attribute_identifier')?.getDisplayText();
 				if (name === undefined || current.parent?.type !== 'object') return undefined;
 				segments.unshift(name);
-				current = current.parent.parent;
 			} else if (current.type === 'array_lit') {
 				segments.unshift('[]');
-				current = current.parent;
+			} else if (isMergeCall(current)) {
+				if (previous.type !== 'object' && !isMergeCall(previous)) return undefined;
 			} else if (current.type === 'assignment') {
-				return current.getDisplayText() === 'inputs' && current.parent?.type === 'root' ? segments : undefined;
-			} else return undefined;
+				return current.getDisplayText() === 'inputs' && current.parent?.type === 'root' && previous.type === 'object' ? segments : undefined;
+			} else if (current.type !== 'object') return undefined;
+			previous = current;
+			current = current.parent;
 		}
 		return undefined;
 	}

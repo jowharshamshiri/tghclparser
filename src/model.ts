@@ -212,6 +212,30 @@ export function plainStringMember(container: Token | null | undefined, name: str
 	return value?.type === 'string_lit' ? String(value.value) : undefined;
 }
 
+/**
+ * Recognises a call to `merge`, whose object arguments become the keys of one value.
+ *
+ * @param token any token.
+ * @returns true for a `merge(...)` function call.
+ */
+export function isMergeCall(token: Token | null | undefined): boolean {
+	return token?.type === 'function_call' && token.value === 'merge';
+}
+
+/**
+ * The object literals whose keys a value has: the value itself when it is an object literal, or each object literal
+ * a `merge(...)` call is given, through nested calls, in argument order. Other arguments, such as references, add
+ * keys that cannot be read here.
+ *
+ * @param value a value token.
+ * @returns the object literals, empty when the value is neither an object literal nor a `merge(...)` call.
+ */
+export function mergedObjectLiterals(value: Token | null | undefined): Token[] {
+	if (value?.type === 'object') return [value];
+	if (!value || !isMergeCall(value)) return [];
+	return value.children.filter(child => child.type !== 'function_identifier').flatMap(mergedObjectLiterals);
+}
+
 export enum PositionContext {
 	Block,
 	Function,

@@ -9,6 +9,7 @@ import type { HclToken } from '../hcl-scanner';
 import { scanHclTokens } from '../hcl-scanner';
 import { escapeMarkdownText, markdownCode } from '../markdown';
 import type { AttributeDefinition, BlockDefinition, RuntimeValue, Token, ValueType } from '../model';
+import { mergedObjectLiterals } from '../model';
 import type { ModuleType, ModuleVariableTypeKind } from '../module-variables';
 import { anyType, moduleTypeKind } from '../module-variables';
 import type { ParsedDocument } from '../ParsedDocument';
@@ -28,6 +29,16 @@ interface BlockFrame {
 	key?: string;
 	/** The offset of the opening brace or bracket. */
 	open: number;
+}
+
+/** A call or parenthesis the cursor sits inside, which completion only follows through for `merge`. */
+interface CallFrame {
+	/** True for a `merge(` call, whose object arguments take the key the call is assigned to. */
+	merge: boolean;
+	/** The key a `merge(` call's value is assigned to, inherited by a `merge(` nested directly in another. */
+	key?: string;
+	/** How many block frames were open when the call opened, so a brace closing them discards it. */
+	depth: number;
 }
 
 /**
@@ -191,6 +202,7 @@ export class CompletionsProvider {
 		const offset = this.offsetAt(text, position);
 		const beforeCursor = text.slice(0, offset);
 		const blocks: BlockFrame[] = [];
+		const calls: CallFrame[] = [];
 		let inString = false;
 		let inLineComment = false;
 		let inBlockComment = false;
@@ -229,11 +241,14 @@ export class CompletionsProvider {
 				const header = prefix.match(/^\s*([\w-]+)(?:\s+"([^"]+)")?\s*$/);
 				if (header) blocks.push({ type: header[1], label: header[2], open: index });
 				else if (/^\s*inputs\s*=\s*$/.test(prefix)) blocks.push({ type: '<inputs>', open: index });
-				else blocks.push({ type: '<expression>', key: this.keyOf(prefix), open: index });
+				else blocks.push({ type: '<expression>', key: this.keyOf(prefix) ?? this.mergeKey(calls, blocks), open: index });
 			}
 			if (char === '[') blocks.push({ type: '<array>', key: this.keyOf(linePrefix.slice(0, -1)), open: index });
 			if (char === ']' && blocks.at(-1)?.type === '<array>') blocks.pop();
 			if (char === '}' && blocks.length > 0) blocks.pop();
+			if (char === '(') calls.push(this.callFrame(linePrefix.slice(0, -1), calls, blocks));
+			if (char === ')' && calls.at(-1)?.depth === blocks.length) calls.pop();
+			while ((calls.at(-1)?.depth ?? 0) > blocks.length) calls.pop();
 		}
 
 		return {
@@ -252,6 +267,37 @@ export class CompletionsProvider {
 	private keyOf(prefix: string): string | undefined {
 		const match = prefix.match(keyPrefix);
 		return match ? match[1] ?? match[2] : undefined;
+	}
+
+	/**
+	 * Describes a call or parenthesis being opened. A `merge(` takes the key from `key = merge(` on its line, or from
+	 * the `merge(` it is passed to directly.
+	 *
+	 * @param prefix the text of the line before the opening parenthesis.
+	 * @param calls the calls already open, innermost last.
+	 * @param blocks the frames already open.
+	 * @returns the frame to push.
+	 */
+	private callFrame(prefix: string, calls: CallFrame[], blocks: BlockFrame[]): CallFrame {
+		const name = prefix.match(/([\w-]+)\s*$/);
+		if (name?.[1] !== 'merge') return { merge: false, depth: blocks.length };
+		const enclosing = calls.at(-1);
+		const key = enclosing?.merge && enclosing.depth === blocks.length ? enclosing.key : this.keyOf(prefix.slice(0, name.index));
+		return { merge: true, key, depth: blocks.length };
+	}
+
+	/**
+	 * The key an object literal opened directly inside a `merge(` call takes inside `inputs`, so its keys complete as
+	 * the merged value's. Outside `inputs` such an object has no key.
+	 *
+	 * @param calls the calls open, innermost last.
+	 * @param blocks the frames open, before the object's own.
+	 * @returns the key of the `merge(` call, or undefined when the object is not one of its direct arguments.
+	 */
+	private mergeKey(calls: CallFrame[], blocks: BlockFrame[]): string | undefined {
+		const call = calls.at(-1);
+		if (!call?.merge || call.depth !== blocks.length || !blocks.some(frame => frame.type === '<inputs>')) return undefined;
+		return call.key;
 	}
 
 	private offsetAt(text: string, position: Position): number {
@@ -502,21 +548,24 @@ export class CompletionsProvider {
 
 	/**
 	 * Keys already written in the nested object the frames lead to, when the document parses and the path has no
-	 * array in it.
+	 * array in it. A value built by `merge(...)` has the keys of every object literal it is given.
 	 *
 	 * @param document the document being completed.
 	 * @param frames the frames inside `inputs`, outermost first.
 	 * @returns the key names, or an empty list whenever they cannot be read.
 	 */
 	private presentKeysAt(document: ParsedDocument, frames: BlockFrame[]): string[] {
-		let value = document.getInputsAssignment?.()?.children.find(child => child.type !== 'root_assignment_identifier');
+		const inputs = document.getInputsAssignment?.()?.children.find(child => child.type !== 'root_assignment_identifier');
+		let objects = inputs?.type === 'object' ? [inputs] : [];
 		for (const frame of frames) {
-			if (!value || value.type !== 'object' || frame.key === undefined || frame.type === '<array>') return [];
-			const attribute = value.children.find(child => child.type === 'attribute' && this.attributeName(child) === frame.key);
-			value = attribute?.children.find(child => child.type !== 'attribute_identifier');
+			if (frame.key === undefined || frame.type === '<array>') return [];
+			const attribute = objects.flatMap(object => object.children).find(child => child.type === 'attribute' && this.attributeName(child) === frame.key);
+			objects = mergedObjectLiterals(attribute?.children.find(child => child.type !== 'attribute_identifier'));
 		}
-		if (!value || value.type !== 'object') return [];
-		return value.children.filter(child => child.type === 'attribute').map(child => this.attributeName(child)).filter((name): name is string => name !== undefined);
+		return objects
+			.flatMap(object => object.children.filter(child => child.type === 'attribute'))
+			.map(child => this.attributeName(child))
+			.filter((name): name is string => name !== undefined);
 	}
 
 	/**

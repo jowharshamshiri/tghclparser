@@ -6,7 +6,7 @@ import { URI } from 'vscode-uri';
 
 import { readTypeConstraint, tokenToNode } from '../inline-functions';
 import type { AttributeDefinition, BlockDefinition, FunctionDefinition, Token, ValueType } from '../model';
-import { plainStringMember } from '../model';
+import { isMergeCall, mergedObjectLiterals, plainStringMember } from '../model';
 import type { ModuleType } from '../module-variables';
 import { untrustedReason } from '../module-variables';
 import type { ParsedDocument } from '../ParsedDocument';
@@ -167,17 +167,25 @@ export class DiagnosticsProvider {
 	/**
 	 * Checks a literal value against the type constraint of the input it is assigned to. Object literals are
 	 * checked for attributes the type does not declare and for required attributes left out, and the walk continues
-	 * through nested objects, list and set elements and map values. Anything that is not a literal, such as a
-	 * `merge(...)` call or a reference, is left alone. `owner` is the key the value is assigned to, where a missing
-	 * attribute is reported; a list element has no key, so it is reported on the element itself.
+	 * through nested objects, list and set elements and map values. Each object literal a `merge(...)` call is given
+	 * is checked against the call's type too, except for missing attributes, which its other arguments may supply.
+	 * Anything else that is not a literal, such as a reference, is left alone. `owner` is the key the value is assigned
+	 * to, where a missing attribute is reported; a list element has no key, so it is reported on the element itself.
 	 *
 	 * @param value the value token.
 	 * @param type the type constraint the value must satisfy.
 	 * @param label the path of the value as a message names it, such as `ipam.rules[0]`.
 	 * @param owner the token a missing-attributes finding is reported on.
 	 * @param diagnostics the list findings are appended to.
+	 * @param partial true for an object literal `merge` combines with other values, whose missing attributes are not
+	 *   reported.
 	 */
-	private validateInputValue(value: Token, type: ModuleType, label: string, owner: Token, diagnostics: Diagnostic[]): void {
+	private validateInputValue(value: Token, type: ModuleType, label: string, owner: Token, diagnostics: Diagnostic[], partial = false): void {
+		if (isMergeCall(value)) {
+			if (type.kind !== 'object' && type.kind !== 'map') return;
+			for (const literal of mergedObjectLiterals(value)) this.validateInputValue(literal, type, label, owner, diagnostics, true);
+			return;
+		}
 		if (type.kind === 'object' && value.type === 'object') {
 			const present = new Set<string>();
 			for (const attribute of value.children.filter(child => child.type === 'attribute')) {
@@ -194,7 +202,7 @@ export class DiagnosticsProvider {
 				if (assigned) this.validateInputValue(assigned, declared.type, `${label}.${name}`, identifier, diagnostics);
 			}
 			const missing = type.attributes.filter(attribute => !attribute.optional && !present.has(attribute.name)).map(attribute => attribute.name);
-			if (missing.length > 0) {
+			if (!partial && missing.length > 0) {
 				diagnostics.push(this.diagnostic(owner, `Missing required attributes in ${label}: ${missing.join(', ')}`, DiagnosticSeverity.Warning));
 			}
 			return;

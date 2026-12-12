@@ -194,15 +194,39 @@ locals { reference = REFERENCE }`;
 		}
 	});
 
-	it('offers nothing for a key the type does not describe or inside a merge call', async () => {
+	it('offers nothing for a key the type does not describe or inside a call other than merge', async () => {
 		for (const text of [
 			'inputs = {\n  ipam = {\n    unknown = {\n      ',
-			'inputs = {\n  ipam = merge(local.defaults, {\n    ',
-			'inputs = {\n  ipam = {\n    rules = [\n      '
+			'inputs = {\n  ipam = tomap({\n    ',
+			'inputs = {\n  ipam = {\n    rules = [\n      ',
+			'inputs = {\n  ipam = merge(local.defaults, lookup({\n    '
 		]) {
 			const items = await provider.getCompletions(text, positionAtEnd(text), null, moduleDocument());
 			expect(items, JSON.stringify(text)).to.deep.equal([]);
 		}
+	});
+
+	it('offers the attributes of an object literal passed to merge as the merged value\'s', async () => {
+		for (const text of [
+			'inputs = {\n  ipam = merge(local.defaults, {\n    ',
+			'inputs = {\n  ipam = merge(\n    local.defaults,\n    {\n      ',
+			'inputs = {\n  ipam = merge(local.defaults, merge(local.more, {\n    ',
+			'inputs = {\n  ipam = merge({ enable = true }, {\n    '
+		]) {
+			const items = await provider.getCompletions(text, positionAtEnd(text), null, moduleDocument());
+			expect(items.map(item => item.label).sort(), JSON.stringify(text)).to.deep.equal(['accounts', 'description', 'enable', 'rules']);
+		}
+		const element = 'inputs = {\n  ipam = {\n    rules = [merge(local.rule, {\n      ';
+		const items = await provider.getCompletions(element, positionAtEnd(element), null, moduleDocument());
+		expect(items.map(item => item.label)).to.deep.equal(['id']);
+	});
+
+	it('gives an object passed to merge outside inputs no key', async () => {
+		const text = 'remote_state {\n  backend = "s3"\n  config = merge(local.config, {\n    ';
+		const items = await provider.getCompletions(text, positionAtEnd(text), null, documentFor('file:///repo/terragrunt.hcl'));
+		const before = 'remote_state {\n  backend = "s3"\n  config = tomap({\n    ';
+		const baseline = await provider.getCompletions(before, positionAtEnd(before), null, documentFor('file:///repo/terragrunt.hcl'));
+		expect(items.map(item => item.label)).to.deep.equal(baseline.map(item => item.label));
 	});
 
 	it('offers nothing structural inside a nested inputs value', async () => {
