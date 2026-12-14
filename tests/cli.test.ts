@@ -2159,6 +2159,132 @@ describe('CLI configuration discovery', function () {
 	});
 });
 
+describe('CLI on a dependencies path that is not a directory', function () {
+	// Each case is a process of its own.
+	this.timeout(60000);
+	const cli = path.resolve('dist/cli.cjs');
+	const missing = (entries: string[]): string => `Found paths in the 'dependencies' block that do not exist: [${entries.join(' ')}]`;
+	let root: string;
+
+	beforeEach(async () => {
+		root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'tghclp-dependencies-')));
+	});
+
+	afterEach(async () => {
+		await fs.rm(root, {recursive: true, force: true});
+	});
+
+	it('fails render and a run with Terragrunt v1.2.2\'s message, naming each path that is not a directory', async () => {
+		const unit = path.join(root, 'unit');
+		await fs.mkdir(path.join(unit, 'present'), {recursive: true});
+		await fs.writeFile(path.join(unit, 'afile'), '');
+		await fs.symlink('gone', path.join(unit, 'dangling'));
+		await fs.symlink('present', path.join(unit, 'linked'));
+		await fs.writeFile(path.join(unit, 'terragrunt.hcl'), [
+			'dependencies {',
+			'  paths = ["../nope", "present", "./missing/", "afile", "dangling", "linked", "/nonexistent-tghclp/x/../y", "../nope"]',
+			'}',
+			''
+		].join('\n'));
+		await fs.writeFile(path.join(root, 'tofu'), `#!/bin/sh\ntouch "${path.join(root, 'ran')}"\n`, {mode: 0o755});
+		// What Terragrunt v1.2.2 reports for the same unit: a path that is relative to the unit, cleaned, an absolute
+		// one as written, each in the order and as often as it is written. A file and a dangling link are not
+		// directories; a link to a directory is one.
+		const expected = missing([
+			`../nope (${path.join(root, 'nope')})`,
+			`./missing/ (${path.join(unit, 'missing')})`,
+			`afile (${path.join(unit, 'afile')})`,
+			`dangling (${path.join(unit, 'dangling')})`,
+			'/nonexistent-tghclp/x/../y (/nonexistent-tghclp/x/../y)',
+			`../nope (${path.join(root, 'nope')})`
+		]);
+		for (const args of [['render'], ['render', '--json'], ['plan', '--tf-path', path.join(root, 'tofu')]]) {
+			const result = spawnSync(process.execPath, [cli, ...args, '--working-dir', unit], {cwd: unit, encoding: 'utf8'});
+			expect(result.status, args.join(' ')).to.equal(1);
+			expect(result.stdout, args.join(' ')).to.equal('');
+			expect(result.stderr.trim(), args.join(' ')).to.equal(expected);
+		}
+		// The run stops before it runs anything.
+		expect(fsSync.existsSync(path.join(root, 'ran'))).to.equal(false);
+	});
+
+	it('resolves an included file\'s paths against the unit, a read configuration\'s against its own folder, and a JSON configuration\'s', async () => {
+		for (const dir of ['inc', 'nomerge', 'rtc', 'other', 'json']) await fs.mkdir(path.join(root, dir));
+		await fs.writeFile(path.join(root, 'root.hcl'), 'dependencies {\n  paths = ["nope"]\n}\n');
+		await fs.writeFile(path.join(root, 'inc', 'terragrunt.hcl'), 'include "root" {\n  path = "../root.hcl"\n}\n');
+		await fs.writeFile(path.join(root, 'nomerge', 'terragrunt.hcl'), 'include "root" {\n  path           = "../root.hcl"\n  merge_strategy = "no_merge"\n}\n');
+		await fs.writeFile(path.join(root, 'other', 'terragrunt.hcl'), 'dependencies {\n  paths = ["../nope"]\n}\n');
+		await fs.writeFile(path.join(root, 'rtc', 'terragrunt.hcl'), 'locals {\n  other = read_terragrunt_config("../other/terragrunt.hcl")\n}\n');
+		await fs.writeFile(path.join(root, 'json', 'terragrunt.hcl.json'), '{"dependencies": {"paths": ["../nope"]}}');
+		const render = (dir: string, ...args: string[]) => spawnSync(process.execPath, [cli, 'render', ...args, '--working-dir', path.join(root, dir)], {cwd: path.join(root, dir), encoding: 'utf8'});
+		// What Terragrunt v1.2.2 does with the same files.
+		for (const args of [[], ['--json']]) {
+			const included = render('inc', ...args);
+			expect(included.status).to.equal(1);
+			expect(included.stderr.trim()).to.equal(missing([`nope (${path.join(root, 'inc', 'nope')})`]));
+			// A configuration included without merging is not converted, and nothing in it is checked.
+			const unmerged = render('nomerge', ...args);
+			expect(unmerged.status).to.equal(0, unmerged.stderr);
+			const json = render('json', ...args);
+			expect(json.status).to.equal(1);
+			expect(json.stderr.trim()).to.equal(missing([`../nope (${path.join(root, 'nope')})`]));
+		}
+		const read = render('rtc');
+		expect(read.status).to.equal(1);
+		expect(read.stderr).to.contain(missing([`../nope (${path.join(root, 'nope')})`]));
+	});
+
+	it('resolves a path through a link by its name, as Terragrunt v1.2.2 does, not by where the link leads', async () => {
+		// link/../x is x beside the link, whatever folder the link leads into.
+		for (const unit of ['fails', 'passes']) {
+			await fs.mkdir(path.join(root, unit, 'nested', 'inner'), {recursive: true});
+			await fs.symlink(path.join('nested', 'inner'), path.join(root, unit, 'link'));
+			await fs.writeFile(path.join(root, unit, 'terragrunt.hcl'), 'dependencies {\n  paths = ["link/../x"]\n}\n');
+		}
+		await fs.mkdir(path.join(root, 'fails', 'nested', 'x'));
+		await fs.mkdir(path.join(root, 'passes', 'x'));
+		const render = (unit: string) => spawnSync(process.execPath, [cli, 'render', '--working-dir', path.join(root, unit)], {cwd: path.join(root, unit), encoding: 'utf8'});
+		const fails = render('fails');
+		expect(fails.status).to.equal(1);
+		expect(fails.stderr.trim()).to.equal(missing([`link/../x (${path.join(root, 'fails', 'x')})`]));
+		const passes = render('passes');
+		expect(passes.status).to.equal(0, passes.stderr);
+		expect(passes.stdout).to.equal('dependencies {\n  paths = ["link/../x"]\n}\n');
+	});
+
+	it('validates as Terragrunt v1.2.2 does: a diagnostic at each missing path the unit spells out, else the error', async () => {
+		for (const dir of ['unit/b', 'inc', 'computed']) await fs.mkdir(path.join(root, dir), {recursive: true});
+		await fs.writeFile(path.join(root, 'unit', 'terragrunt.hcl'), 'locals {\n  x = 1\n}\ndependencies {\n  paths = ["a", "b",\n    "./c/", "a"]\n}\n');
+		await fs.writeFile(path.join(root, 'root.hcl'), 'dependencies {\n  paths = ["nope"]\n}\n');
+		await fs.writeFile(path.join(root, 'inc', 'terragrunt.hcl'), 'include "root" {\n  path = "../root.hcl"\n}\n');
+		await fs.writeFile(path.join(root, 'computed', 'terragrunt.hcl'), 'locals {\n  d = "nope2"\n}\ndependencies {\n  paths = ["nope1", local.d]\n}\n');
+		const validate = (dir: string) => spawnSync(process.execPath, [cli, 'hcl', 'validate', '--json', '--working-dir', path.join(root, dir)], {cwd: path.join(root, dir), encoding: 'utf8'});
+		// What Terragrunt v1.2.2 reports for the same files, but for the source snippet it adds to each diagnostic.
+		const at = (line: number, column: number, byte: number, length: number) => ({
+			range: {
+				filename: path.join(root, 'unit', 'terragrunt.hcl'),
+				start: {line, column, byte},
+				end: {line, column: column + length, byte: byte + length}
+			},
+			summary: 'Missing dependency',
+			detail: 'This directory does not exist.',
+			severity: 'error'
+		});
+		const spelled = validate('unit');
+		expect(spelled.status).to.equal(1, spelled.stderr);
+		expect(JSON.parse(spelled.stdout)).to.deep.equal([at(5, 12, 45, 3), at(6, 5, 59, 6), at(6, 13, 67, 3)]);
+		// A path the unit does not spell out, from an include or computed, leaves the error as it is.
+		const included = validate('inc');
+		expect(included.status).to.equal(1);
+		expect(included.stdout).to.equal('');
+		expect(included.stderr.trim()).to.equal(missing([`nope (${path.join(root, 'inc', 'nope')})`]));
+		const computed = validate('computed');
+		expect(computed.status).to.equal(1);
+		expect(computed.stdout).to.equal('');
+		expect(computed.stderr.trim()).to.equal(missing([`nope1 (${path.join(root, 'computed', 'nope1')})`, `nope2 (${path.join(root, 'computed', 'nope2')})`]));
+	});
+});
+
 describe('CLI dependency graph', function () {
 	this.timeout(20000);
 

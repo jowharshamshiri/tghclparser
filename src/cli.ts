@@ -28,7 +28,7 @@ import { filterFiles, FilterSyntaxError, parseFilter, parseFilterQueries, pathGl
 import type { Filter } from './terragrunt-filter';
 import { unifiedDiff } from './unified-diff';
 import { createRegistryResolver } from './registry';
-import { decodeJsonConfig, terragruntConfigAsCty } from './terragrunt-config';
+import { decodeJsonConfig, DependencyDirNotFoundError, isDirectory, terragruntConfigAsCty } from './terragrunt-config';
 import type { ErrorHook, Hook, TerragruntConfig } from './terragrunt-config';
 import { terragruntConfigAsHcl } from './terragrunt-config-hcl';
 import { RemoteModuleStore } from './remote-modules';
@@ -2111,7 +2111,7 @@ async function renderConfig(argv: string[]): Promise<number> {
 	if (realConfig.endsWith('.json')) {
 		const parsed: unknown = parseJsonDocument(content);
 		validateJSONShape(parsed, path.basename(realConfig));
-		const config = await decodeJsonConfig(parsed, realConfig);
+		const config = await decodeJsonConfig(parsed, realConfig, path.dirname(realConfig));
 		process.stdout.write(json ? `${renderedJson(terragruntConfigAsCty(config))}\n` : terragruntConfigAsHcl(config));
 		return 0;
 	}
@@ -2921,7 +2921,7 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
 		if (configFile.endsWith('.json')) {
 			const parsed: unknown = parseJsonDocument(content);
 			validateJSONShape(parsed, path.basename(configFile));
-			rendered = await decodeJsonConfig(parsed, configFile);
+			rendered = await decodeJsonConfig(parsed, configFile, unitDir);
 		} else {
 		await materializeGeneratedFiles(configFile, content, executionWorkingDir, options.tfPath, options.command);
 			const evaluator = evaluatorFor({
@@ -3063,6 +3063,8 @@ async function inheritedInlineFunctions(
  *   written, reporting nothing for what is computed from its secrets. Only
  *   `hcl validate --offline` sets it; Terragrunt fails on such a file.
  * @returns the problems found, empty when the configuration is valid.
+ * @throws DependencyDirNotFoundError for a `dependencies` path that is not a directory, which a run reports as it is
+ *   and `hcl validate` points at where it is written.
  */
 async function validateFile(
 	filePath: string,
@@ -3103,6 +3105,7 @@ async function validateFile(
 	// the unit will.
 	const evaluator = evaluatorFor({experiments, terraformCommand, skipOutputs, readEncryptedSops});
 	const result = await evaluator.evaluateUnit(filePath, content, workDir);
+	if (result.missingDependencies) throw result.missingDependencies;
 	// Without outputs, a value that needs a dependency's is unresolved, as is
 	// one computed from a secret read as written: neither is a fault in the
 	// configuration.
@@ -3161,6 +3164,57 @@ export function inOrder<R>(emit: (result: R) => void): (result: R, index: number
 			emit(ready);
 		}
 	};
+}
+
+/**
+ * The string an expression gives with nothing to evaluate it against, as Terragrunt's literalPath reads it: a string,
+ * or a template of nothing but strings. Undefined for anything that needs a variable or a function.
+ */
+function constantString(node: any): string | undefined {
+	if (node.type === 'string_lit') return String(node.value);
+	if (node.type !== 'interpolated_string') return undefined;
+	let text = '';
+	for (const part of node.children ?? []) {
+		const value = part.type === 'interpolation' && part.children?.length === 1 ? constantString(part.children[0]) : constantString(part);
+		if (value === undefined) return undefined;
+		text += value;
+	}
+	return text;
+}
+
+/**
+ * What `hcl validate` reports for a unit whose `dependencies` paths are not all directories, as Terragrunt v1.2.2
+ * reports it: a diagnostic at each element of a `dependencies` list in the unit's own file that spells out a path
+ * that is not a directory, when those are as many as the paths the error names. A path that is computed, or that a
+ * file the unit includes declares, has nothing to point at, and the error is then reported as it is.
+ *
+ * @returns the diagnostics, or undefined when they would not account for every path the error names.
+ */
+async function pointAtMissingDependencies(filePath: string, error: DependencyDirNotFoundError): Promise<DiagnosticOutput[] | undefined> {
+	const content = await fs.readFile(filePath, 'utf8');
+	const unitDir = path.dirname(filePath);
+	const ast: any = parseHclSyntax(content, filePath, filePath);
+	const position = (at: {offset: number; line: number; column: number}) => ({line: at.line, column: at.column, byte: Buffer.byteLength(content.slice(0, at.offset), 'utf8')});
+	const diagnostics: DiagnosticOutput[] = [];
+	for (const block of ast.children ?? []) {
+		if (block.type !== 'block' || block.value !== 'dependencies') continue;
+		const attribute = (block.children ?? []).find((child: any) => child.type === 'attribute' && child.value === 'paths');
+		const list = attribute?.children?.find((child: any) => child.type !== 'attribute_identifier');
+		if (list?.type !== 'array_lit') continue;
+		for (const element of list.children ?? []) {
+			const written = constantString(element);
+			if (written === undefined) continue;
+			const native = written.split('/').join(path.sep);
+			if (await isDirectory(path.isAbsolute(native) ? native : path.join(unitDir, native))) continue;
+			diagnostics.push({
+				range: {filename: filePath, start: position(element.location.start), end: position(element.location.end)},
+				summary: 'Missing dependency',
+				detail: 'This directory does not exist.',
+				severity: 'error'
+			});
+		}
+	}
+	return diagnostics.length === error.dirs.length ? diagnostics : undefined;
 }
 
 async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
@@ -3347,12 +3401,13 @@ async function main(argv: string[]): Promise<number> {
 		}
 	};
 	// As Terragrunt does, a file that cannot be validated does not stop the others: its error is reported after every
-	// other file's findings.
+	// other file's findings. Dependencies paths that are not directories are findings where the unit spells them out.
 	const validate = async (file: string): Promise<FileValidation> => {
 		try {
 			return { findings: await validateFile(file, parsed.workingDir, parsed.experiments, 'validate', true, parsed.offline) };
 		} catch (error) {
-			return { findings: [], error };
+			const pointed = error instanceof DependencyDirNotFoundError ? await pointAtMissingDependencies(file, error) : undefined;
+			return pointed === undefined ? { findings: [], error } : { findings: pointed };
 		}
 	};
 	const validations = await mapLimited(files, os.availableParallelism(), validate, inOrder(validation => print(validation.findings)));

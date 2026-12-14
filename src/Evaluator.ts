@@ -34,7 +34,7 @@ import {
 	templatePart,
 	unwrapSensitive
 } from './functions/utils';
-import { decodeConfigFile, mergeDeep, mergeShallow, terragruntConfigAsCty, throughJson, UNRESOLVED } from './terragrunt-config';
+import { checkDependencyDirs, decodeConfigFile, decodeDependencies, DependencyDirNotFoundError, mergeDeep, mergeShallow, terragruntConfigAsCty, throughJson, UNRESOLVED } from './terragrunt-config';
 import type { ConfigBlock, ConfigBody, Plain, TerragruntConfig } from './terragrunt-config';
 import { rewriteLegacyGcsPublicSource, terraformSourceURL, terraformSourceWorkingDir } from './tf-source';
 import { isDefect } from './unresolved';
@@ -353,6 +353,8 @@ export interface ConfigEvaluationResult {
 	 * error has no place in the configuration, such as a file that cannot be read.
 	 */
 	problems?: EvaluationProblem[];
+	/** The error is a `dependencies` path that is not a directory, which `hcl validate` points at where it is written. */
+	missingDependencies?: DependencyDirNotFoundError;
 }
 
 interface IncludeRef {
@@ -752,6 +754,7 @@ export class ConfigEvaluator {
 			this.assertTrusted('Semantic evaluation');
 			const workspaceRoot = await this.resolveWorkspaceRoot(workDir);
 			const result = await this.evaluateFile(configPath, content, workspaceRoot);
+			await this.checkUnitDependencyDirs(result);
 			if (result.inputs === null) return { valid: true, inputs: null };
 			return { valid: true, inputs: makeObjectValue(result.inputs) };
 		} catch (error) {
@@ -760,6 +763,7 @@ export class ConfigEvaluator {
 				inputs: null,
 				error: error instanceof Error ? error.message : String(error),
 				...(error instanceof UnresolvedRenderValueError ? { unresolved: true } : {}),
+				...(error instanceof DependencyDirNotFoundError ? { missingDependencies: error } : {}),
 				...(error instanceof LocatedEvaluationError
 					? { problems: [error, ...error.further].map(fault => ({ message: fault.message, filePath: fault.filePath, range: fault.range })) }
 					: {})
@@ -1643,6 +1647,25 @@ export class ConfigEvaluator {
 	}
 
 	/**
+	 * Checks the `dependencies` paths of each file merged into the unit as Terragrunt does when it converts the file for
+	 * the unit: the unit's own, its autoinclude and each include it merges, in the order {@link readTerragruntConfig}
+	 * decodes them, each against the unit's folder. Only the `dependencies` block of each is decoded.
+	 *
+	 * @throws DependencyDirNotFoundError for the first file naming a path that is not a directory.
+	 */
+	private async checkUnitDependencyDirs(result: FileResult): Promise<void> {
+		const files = [result];
+		if (result.scope.autoinclude) files.push(result.scope.autoinclude);
+		for (const name of [...result.scope.includes.keys()].reverse()) {
+			const include = result.scope.includes.get(name)!;
+			if (include.mergeStrategy !== 'no_merge') files.push(include.result);
+		}
+		for (const file of files) {
+			await checkDependencyDirs(await decodeDependencies(this.configBody(file, this.mergedScope(file, result))), result.scope.dir);
+		}
+	}
+
+	/**
 	 * The configuration of the unit a file result is for, decoded and merged as Terragrunt's ParseConfig does: the
 	 * unit's own, then its autoinclude merged over it shallowly, then each include merged under it, the last first,
 	 * by the include's strategy. The locals are the unit's own and the exclude block the unit's when it has one; the
@@ -1653,14 +1676,16 @@ export class ConfigEvaluator {
 		for (const [name, issue] of withValues ? result.unresolvedInputs : []) {
 			this.recordUnresolved({file: issue.file, field: `inputs.${name}`, reason: issue.reason});
 		}
-		const own = await decodeConfigFile(this.configBody(result, result.scope));
+		// Terragrunt converts each file merged into the unit for the unit, in its folder.
+		const unitDir = result.scope.dir;
+		const own = await decodeConfigFile(this.configBody(result, result.scope), unitDir);
 		const autoinclude = result.scope.autoinclude;
-		if (autoinclude) mergeShallow(own, await decodeConfigFile(this.configBody(autoinclude, this.mergedScope(autoinclude, result))));
+		if (autoinclude) mergeShallow(own, await decodeConfigFile(this.configBody(autoinclude, this.mergedScope(autoinclude, result)), unitDir));
 		let config = own;
 		for (const name of [...result.scope.includes.keys()].reverse()) {
 			const include = result.scope.includes.get(name)!;
 			if (include.mergeStrategy === 'no_merge') continue;
-			const included = await decodeConfigFile(this.configBody(include.result, this.mergedScope(include.result, result)));
+			const included = await decodeConfigFile(this.configBody(include.result, this.mergedScope(include.result, result)), unitDir);
 			if (include.mergeStrategy === 'deep') mergeDeep(included, config);
 			else mergeShallow(included, config);
 			config = included;
