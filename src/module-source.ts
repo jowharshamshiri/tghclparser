@@ -52,15 +52,10 @@ export type ModuleSourceClass =
 		reason: string;
 	};
 
-/** Where a source string came from, which decides which forms are fetched. */
+/** How a source string is read. */
 export interface ClassifyOptions {
 	/** The host `tfr:///` means; `registry.terraform.io` when omitted. */
 	defaultRegistryHost?: string;
-	/**
-	 * `authored` for a source written in a configuration, `registry` for a download location a registry returned.
-	 * Git repositories are fetched for registry locations; an authored git source is not fetched yet.
-	 */
-	origin?: 'authored' | 'registry';
 }
 
 const publicRegistryHosts = new Set(['registry.terraform.io', 'registry.opentofu.org']);
@@ -72,7 +67,7 @@ const knownSecrets = new Set<string>();
  * source is reported as `other` with the reason rather than thrown.
  *
  * @param source the source as written or evaluated.
- * @param options where the source came from and what the default registry is.
+ * @param options what the default registry is.
  * @returns the classification.
  */
 export function classifyModuleSource(source: string, options: ClassifyOptions = {}): ModuleSourceClass {
@@ -86,11 +81,7 @@ export function classifyModuleSource(source: string, options: ClassifyOptions = 
 	if (!parts.forced && /^https?:\/\//i.test(parts.repository)) {
 		return { kind: 'other', getter: 'archive', reason: 'archive sources are not fetched by the language service' };
 	}
-	const git = classifyGitSource(parts);
-	if (git.kind === 'git' && options.origin !== 'registry') {
-		return { kind: 'other', getter: 'git', reason: 'git sources are not fetched by the language service yet' };
-	}
-	return git;
+	return classifyGitSource(parts);
 }
 
 /**

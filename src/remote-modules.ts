@@ -443,7 +443,7 @@ export class RemoteModuleStore {
 			return { key, entryDir, moduleDir: path.join(entryDir, 'files'), label: `${sourceLabel}@${version}`, resolved: { version }, immutable: true };
 		}
 		const { location } = await resolver.downloadLocation(module, version, request);
-		const target = classifyModuleSource(location, { origin: 'registry' });
+		const target = classifyModuleSource(location);
 		if (target.kind === 'other' && target.getter === 'archive') {
 			return this.fetchArchive({ resolver, module, version, location, source, sourceLabel, key, entryDir, cacheDir, credentials });
 		}
