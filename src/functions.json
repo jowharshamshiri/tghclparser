@@ -791,7 +791,7 @@
 		},
 		{
 			"name": "get_working_dir",
-			"description": "Returns the absolute path where Terragrunt runs Terraform commands.\n\n* Returns the absolute path to the working directory.\n* Useful when you need to manage substitutions of vars inside a *.tfvars file located in terragrunt's tmp dir.",
+			"description": "Returns the absolute path where Terragrunt runs OpenTofu or Terraform for the unit: the folder its source is downloaded to.\n\n* The path is the download directory (`--download-dir`, by default `.terragrunt-cache` beside the configuration), a folder named by a digest of the unit's directory, one named by a digest of the source's repository, and the module's path within it.\n* The source is `--source` when given, else the unit's `terraform` source with `--source-map` applied, else the unit's own directory; in that source, get_working_dir() is \"\".\n* In an included file it answers for the unit; in a configuration read with read_terragrunt_config(), for that configuration.\n* Useful when you need to manage substitutions of vars inside a *.tfvars file located in terragrunt's tmp dir.",
 			"parameters": [],
 			"arity": { "params": [], "variadic": false },
 			"returnType": {

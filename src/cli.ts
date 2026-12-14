@@ -2094,6 +2094,8 @@ async function renderConfig(argv: string[]): Promise<number> {
 		sourceMap: entriesOf('source-map'),
 		// A relative download directory is the working directory's.
 		downloadDir: path.resolve(workingDir, valuesOf('download-dir')[0] ?? '.terragrunt-cache'),
+		// Strict mode enables every strict control.
+		legacyGcsPublicPrefix: switchOf('strict-mode') || valuesOf('strict-control').includes('legacy-gcs-public-prefix'),
 		featureFlags: entriesOf('feature'),
 		authProviderCmd: valuesOf('auth-provider-cmd')[0]
 	};
@@ -2193,6 +2195,8 @@ function evaluatorFor(options: {
 		terraformCliArgs: options.terraformCliArgs ?? [],
 		...(options.experiments ? {experiments: options.experiments} : {}),
 		...(options.runSettings ? {runSettings: options.runSettings} : {}),
+		// Terragrunt's warnings go to stderr, as it writes them.
+		warn: message => console.error(message),
 		workspaceTrusted: true,
 		allowedPaths,
 		partialRender: options.partialRender,
