@@ -496,6 +496,8 @@ export interface FunctionContext {
 	 * repository made while the run goes on is not seen. Without it every lookup walks afresh.
 	 */
 	repoRoots?: Map<string, string>;
+	/** What get_working_dir() answers: the directory Terragrunt runs OpenTofu in for the unit being evaluated. */
+	unitWorkingDirectory?: () => Promise<string>;
 	readTerragruntConfig?: (relativePath: string) => Promise<RuntimeValue<ValueType> | undefined>;
 	readTFVarsFile?: (relativePath: string) => Promise<RuntimeValue<ValueType> | undefined>;
 	runCommand?: (program: string, args: string[]) => Promise<string>;

@@ -283,7 +283,8 @@ export const coreFunctionGroup = {
             _args: RuntimeValue<ValueType>[],
             context: FunctionContext
         ): Promise<RuntimeValue<ValueType>> => {
-            return makeStringValue(context.workingDirectory);
+			if (context.unitWorkingDirectory === undefined) throw new Error('Unit working directory context is unavailable');
+			return makeStringValue(await context.unitWorkingDirectory());
         },
         get_env: async (
             args: RuntimeValue<ValueType>[],

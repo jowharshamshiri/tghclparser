@@ -36,6 +36,7 @@ import {
 } from './functions/utils';
 import { decodeConfigFile, mergeDeep, mergeShallow, terragruntConfigAsCty, throughJson, UNRESOLVED } from './terragrunt-config';
 import type { ConfigBlock, ConfigBody, Plain, TerragruntConfig } from './terragrunt-config';
+import { rewriteLegacyGcsPublicSource, terraformSourceURL, terraformSourceWorkingDir } from './tf-source';
 import { isDefect } from './unresolved';
 import { isWrittenOut } from './writtenOut';
 import type { Range } from 'vscode-languageserver';
@@ -60,6 +61,8 @@ export interface RunSettings {
 	sourceMap: Map<string, string>;
 	/** `--download-dir`, absolute: where a unit's source is downloaded. */
 	downloadDir: string;
+	/** Whether the `legacy-gcs-public-prefix` strict control is enabled, which keeps a plain GCS URL source as written. */
+	legacyGcsPublicPrefix: boolean;
 	/** `--feature`: the feature flags set, by name, each value as written. */
 	featureFlags: Map<string, string>;
 	/** `--auth-provider-cmd`: the command that supplies credentials; undefined when it is not given. */
@@ -73,6 +76,8 @@ export interface ConfigEvaluatorOptions {
 	experiments?: string[];
 	/** What the flags of `run` ask for; undefined where nothing reads them, as in an editor. */
 	runSettings?: RunSettings;
+	/** Told each warning Terragrunt gives while it evaluates, once each; undefined where no warning is shown. */
+	warn?: (message: string) => void;
 	workspaceTrusted?: boolean;
 	/**
 	 * Directories outside the workspace root a configuration may still read.
@@ -444,6 +449,10 @@ interface DependencyDeclaration {
 interface UnitContext {
 	unitPath: string;
 	unitDir: string;
+	/** Where the unit's source is downloaded, which get_working_dir() answers under. */
+	downloadDir: string;
+	/** The configuration first evaluated, which reads this one when it is read with read_terragrunt_config(). */
+	originalPath: string;
 	/** The unit's own scope, set as soon as the unit's file is parsed. */
 	scope?: Scope;
 	/** The unit's merged dependency blocks by name, built on the first dependency reference. */
@@ -454,6 +463,11 @@ interface UnitContext {
 	structuralScopes: Map<string, Scope>;
 	/** The run's Git repository roots by the directories walked to them, shared with the configurations it reads. */
 	repoRoots: Map<string, string>;
+}
+
+/** Where Terragrunt downloads a configuration's source when no download directory is given: beside it. */
+function defaultDownloadDir(configPath: string): string {
+	return path.join(path.dirname(configPath), '.terragrunt-cache');
 }
 
 type MergeStrategy = 'no_merge' | 'shallow' | 'deep';
@@ -579,6 +593,16 @@ export class ConfigEvaluator {
 		return [...new Map(this.renderUnresolved.map(issue => [JSON.stringify(issue), issue])).values()];
 	}
 
+	/**
+	 * Where the fields left unresolved on this asynchronous chain are recorded, when not in {@link renderUnresolved}:
+	 * a configuration parsed for get_working_dir() keeps its own.
+	 */
+	private readonly unresolvedSink = new AsyncLocalStorage<Array<{file: string; field: string; reason: string}>>();
+
+	private recordUnresolved(issue: {file: string; field: string; reason: string}): void {
+		(this.unresolvedSink.getStore() ?? this.renderUnresolved).push(issue);
+	}
+
 	private async renderField(
 		file: string,
 		field: string,
@@ -588,7 +612,7 @@ export class ConfigEvaluator {
 			return wholeValue(await evaluate());
 		} catch (error) {
 			if (!this.options.partialRender || !(error instanceof UnresolvedRenderValueError)) throw error;
-			this.renderUnresolved.push({file, field, reason: error.message});
+			this.recordUnresolved({file, field, reason: error.message});
 			return undefined;
 		}
 	}
@@ -625,6 +649,13 @@ export class ConfigEvaluator {
 	 * dependency is refused, as Terragrunt refuses it, instead of waiting on itself.
 	 */
 	private readonly dependencyResolutionPath = new AsyncLocalStorage<readonly string[]>();
+	/**
+	 * Set while get_working_dir() parses a unit's configuration for its source, where the function answers "", as
+	 * Terragrunt's stubbed get_working_dir does.
+	 */
+	private readonly workingDirStubbed = new AsyncLocalStorage<boolean>();
+	/** The warnings given, each given once. */
+	private readonly warned = new Set<string>();
 	/** `options.allowedPaths` after realpath, resolved on first use. */
 	private allowedPathsResolved: string[] | undefined;
 
@@ -1111,12 +1142,22 @@ export class ConfigEvaluator {
 		return { name, includePath, expose, mergeStrategy };
 	}
 
-	/** A fresh {@link UnitContext} for evaluating `filePath` as a unit. */
+	/**
+	 * A fresh {@link UnitContext} for evaluating `filePath` as a unit. A configuration read from another keeps the
+	 * reader's download directory, unless that is the reader's default, when it takes its own default, as Terragrunt's
+	 * WithConfigPath does.
+	 */
 	private newUnitContext(filePath: string, unitDir?: string): UnitContext {
 		const unitPath = path.resolve(filePath);
+		const reader = this.unitContext.getStore();
+		const downloadDir = reader === undefined
+			? this.options.runSettings?.downloadDir ?? defaultDownloadDir(unitPath)
+			: reader.downloadDir === defaultDownloadDir(reader.unitPath) ? defaultDownloadDir(unitPath) : reader.downloadDir;
 		return {
 			unitPath,
 			unitDir: unitDir ?? path.dirname(unitPath),
+			downloadDir,
+			originalPath: reader?.originalPath ?? unitPath,
 			resolved: new Map(),
 			structuralScopes: new Map(),
 			repoRoots: this.unitContext.getStore()?.repoRoots ?? new Map()
@@ -1436,6 +1477,7 @@ export class ConfigEvaluator {
 				named: new Map([...scope.includes].map(([name, include]) => [name, include.dir]))
 			},
 			repoRoots: this.unitContext.getStore()?.repoRoots,
+			unitWorkingDirectory: () => this.unitWorkingDirectory(scope),
 			readTerragruntConfig: async (relativePath: string) => {
 				this.assertTrusted('read_terragrunt_config');
 				const target = path.isAbsolute(relativePath)
@@ -1502,6 +1544,43 @@ export class ConfigEvaluator {
 					return this.schema.getFunctionRegistry().evaluateFunction(name, args, await this.makeContext(scope));
 			}
 		};
+	}
+
+	/**
+	 * What get_working_dir() answers in a scope, as Terragrunt v1.2.2 works it out: the configuration of the unit the
+	 * scope serves parsed again, get_working_dir() answering "" in it, for the source the unit downloads, and the
+	 * directory Terragrunt runs OpenTofu in for that source under the unit's download directory. An include answers for
+	 * the unit that includes it, and a configuration read with read_terragrunt_config() for itself.
+	 *
+	 * @throws UnresolvedRenderValueError when a field of that parse is unresolved, as Terragrunt fails the function when
+	 *   the parse fails.
+	 */
+	private async unitWorkingDirectory(scope: Scope): Promise<string> {
+		if (this.workingDirStubbed.getStore() === true) return '';
+		const unit = scope.unit;
+		const unitScope = unit?.scope;
+		if (unit === undefined || unitScope === undefined) throw new Error(`get_working_dir() in ${scope.filePath} is evaluated outside the evaluation of a unit`);
+		const unresolved: Array<{file: string; field: string; reason: string}> = [];
+		const config = await this.workingDirStubbed.run(true, () => this.unresolvedSink.run(unresolved, () => this.includeChain.run([], () =>
+			this.unitContext.run(this.newUnitContext(unit.unitPath), async () =>
+				this.readTerragruntConfig(await this.evaluateFile(unit.unitPath, unitScope.content, unitScope.workspaceRoot), false))
+		)));
+		if (unresolved.length > 0) {
+			const [first] = unresolved;
+			throw new UnresolvedRenderValueError(`get_working_dir() reads ${unit.unitPath}, where ${first.field} in ${first.file} is unresolved: ${first.reason}`);
+		}
+		const run = this.options.runSettings;
+		const warn = (message: string): void => {
+			if (this.warned.has(message)) return;
+			this.warned.add(message);
+			this.options.warn?.(message);
+		};
+		const source = rewriteLegacyGcsPublicSource(
+			terraformSourceURL(run?.source ?? '', run?.sourceMap ?? new Map(), unit.originalPath, config.terraform?.source),
+			run?.legacyGcsPublicPrefix ?? false,
+			warn
+		);
+		return terraformSourceWorkingDir(source, unit.downloadDir, unit.unitDir, warn);
 	}
 
 	private runCommand(scope: Scope, program: string, args: string[]): string {
@@ -1572,7 +1651,7 @@ export class ConfigEvaluator {
 	 */
 	private async readTerragruntConfig(result: FileResult, withOutputs: boolean, withValues = true): Promise<TerragruntConfig> {
 		for (const [name, issue] of withValues ? result.unresolvedInputs : []) {
-			this.renderUnresolved.push({file: issue.file, field: `inputs.${name}`, reason: issue.reason});
+			this.recordUnresolved({file: issue.file, field: `inputs.${name}`, reason: issue.reason});
 		}
 		const own = await decodeConfigFile(this.configBody(result, result.scope));
 		const autoinclude = result.scope.autoinclude;
