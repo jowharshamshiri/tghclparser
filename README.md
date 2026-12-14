@@ -206,6 +206,14 @@ Note that a mocked path may still be read during evaluation — a module doing `
 
 Reading an output that only a disallowed mock would have supplied reports which dependency, which output, where it looked, which commands its mocks are allowed for, and which command is running.
 
+Each path of a `dependencies` block must be a directory, as in Terragrunt. The block is checked in the unit and in each configuration merged into it, with every relative path resolved against the unit's directory by name: `link/../x` is the `x` beside `link`, wherever `link` leads. An absolute path is taken as written. `render`, `run` and the commands it wraps, and `read_terragrunt_config()` (for the configuration it reads, against that configuration's directory) fail on any other path, a file or a link to nothing among them, with Terragrunt's message:
+
+```
+Found paths in the 'dependencies' block that do not exist: [../network (/work/live/network)]
+```
+
+`hcl validate` reports `Missing dependency` at each such path the unit's own file spells out as a string. When some of the paths are computed, or come from a configuration the unit includes, it reports the message above instead, as Terragrunt does.
+
 ## Development
 
 Install dependencies in this directory, with Node 22.18 or later in the 22 line, 24.11 or later in the 24 line, or 26 and up: the build tool needs it, and `npm install` says so and stops on any other. Using the published package has no such requirement. The grammar source is `grammar.peggy`; `src/parser.js` is the checked-in generated parser used by consumers. The test suite contains behavior assertions for includes, completions, file-kind validation, stack references, autoincludes, and workspace graph construction.

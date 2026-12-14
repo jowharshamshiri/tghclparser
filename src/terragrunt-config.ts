@@ -11,6 +11,9 @@
  * converts it: a number given for a string is its decimal text, a string "true" given for a boolean is true.
  */
 
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
 import { CtyNumber } from './cty-number';
 
 /** A value as runtimeValueToPlain gives it. */
@@ -718,10 +721,12 @@ const ROOT_BLOCKS = [
  * into it, and without its locals and inputs, which the caller has.
  *
  * @param body the file.
+ * @param workingDir the folder of the unit the file is read for, which a relative `dependencies` path is resolved
+ *   against.
  * @throws Error for a block or attribute Terragrunt does not take, a value of the wrong type, and each check
- *   ConvertToTerragruntConfig makes.
+ *   ConvertToTerragruntConfig makes, in its order.
  */
-export async function decodeConfigFile(body: ConfigBody): Promise<TerragruntConfig> {
+export async function decodeConfigFile(body: ConfigBody, workingDir: string): Promise<TerragruntConfig> {
 	const where = body.where;
 	refuseBlocks(body, ROOT_BLOCKS);
 	const config = emptyTerragruntConfig();
@@ -738,11 +743,7 @@ export async function decodeConfigFile(body: ConfigBody): Promise<TerragruntConf
 				config.remoteState = await unlessUnresolved(() => decodeRemoteStateBlock(block));
 				break;
 			case 'dependencies':
-				config.dependencies = await unlessUnresolved(async () => {
-					refuseBlocks(block.body, []);
-					const paths = (await readAttributes(block.body, ['paths'], ['paths'])).get('paths');
-					return { paths: toStringList(paths, block.body.where, 'paths') };
-				});
+				config.dependencies = await decodeDependenciesBlock(block);
 				break;
 			case 'dependency': {
 				const dependency = await unlessUnresolved(() => decodeDependency(block));
@@ -788,8 +789,74 @@ export async function decodeConfigFile(body: ConfigBody): Promise<TerragruntConf
 	}
 	const generateAttribute = values.get('generate');
 	if (generateAttribute !== undefined && generateAttribute !== null) generate.push(...decodeGenerateAttribute(generateAttribute, where));
+	await checkDependencyDirs(config.dependencies, workingDir);
 	config.generate = completeGenerate(generate, config.unresolvedGenerate);
 	return config;
+}
+
+/** A `dependencies` block, or undefined when its paths cannot be known yet. */
+async function decodeDependenciesBlock(block: ConfigBlock): Promise<TerragruntConfig['dependencies']> {
+	return unlessUnresolved(async () => {
+		refuseBlocks(block.body, []);
+		const paths = (await readAttributes(block.body, ['paths'], ['paths'])).get('paths');
+		return { paths: toStringList(paths, block.body.where, 'paths') };
+	});
+}
+
+/**
+ * One file's `dependencies` block, decoded as {@link decodeConfigFile} decodes it, without the rest of the file.
+ *
+ * @returns undefined when the file has none, or its paths cannot be known yet.
+ */
+export async function decodeDependencies(body: ConfigBody): Promise<TerragruntConfig['dependencies']> {
+	const block = singleBlock(body, 'dependencies');
+	return block && decodeDependenciesBlock(block);
+}
+
+/** The `dependencies` paths that are not directories, as Terragrunt's validateDependencies reports them. */
+export class DependencyDirNotFoundError extends Error {
+	/** Each path as written, followed by the path looked at: `<path> (<looked at>)`. */
+	readonly dirs: string[];
+
+	constructor(dirs: string[]) {
+		super(`Found paths in the 'dependencies' block that do not exist: [${dirs.join(' ')}]`);
+		this.name = 'DependencyDirNotFoundError';
+		this.dirs = dirs;
+	}
+}
+
+/**
+ * Refuses the `dependencies` paths that are not directories, as Terragrunt's validateDependencies does: an absolute
+ * path is looked at as written, and a relative one is joined to the unit's folder by name, as Go's path.Join joins
+ * it, so that `..` takes away the name before it wherever a link of that name leads. The path is then looked up
+ * following links: a file, a link to nothing and nothing at all are not directories.
+ *
+ * @param workingDir the folder of the unit.
+ * @throws DependencyDirNotFoundError naming every such path, in the order written and as often as written.
+ */
+export async function checkDependencyDirs(dependencies: TerragruntConfig['dependencies'], workingDir: string): Promise<void> {
+	if (!dependencies) return;
+	const missing: string[] = [];
+	for (const written of dependencies.paths) {
+		// filepath.FromSlash, then path.Join, which splits only at `/` and drops a trailing one.
+		const native = written.split('/').join(path.sep);
+		let looked = native;
+		if (!path.isAbsolute(native)) {
+			looked = path.posix.join(workingDir, native);
+			if (looked.length > 1 && looked.endsWith('/')) looked = looked.slice(0, -1);
+		}
+		if (!await isDirectory(looked)) missing.push(`${written} (${looked})`);
+	}
+	if (missing.length > 0) throw new DependencyDirNotFoundError(missing);
+}
+
+/** Whether a path names a directory, following links; one that cannot be looked up does not. */
+export async function isDirectory(target: string): Promise<boolean> {
+	try {
+		return (await fs.stat(target)).isDirectory();
+	} catch {
+		return false;
+	}
 }
 
 /** The blocks of a JSON configuration, and how each is written there: one body, or bodies by label. */
@@ -856,14 +923,15 @@ function jsonBody(value: Record<string, Plain>, where: string, blocks: Record<st
  *
  * @param document the file's JSON document.
  * @param where the file, which the messages name.
+ * @param workingDir the folder of the unit, as {@link decodeConfigFile} takes it.
  * @throws Error for an include, which is not read from a JSON configuration here, for a template sequence, and for
  *   everything {@link decodeConfigFile} refuses.
  */
-export async function decodeJsonConfig(document: Plain, where: string): Promise<TerragruntConfig> {
+export async function decodeJsonConfig(document: Plain, where: string, workingDir: string): Promise<TerragruntConfig> {
 	if (!isRecord(document)) throw new Error('JSON configuration must be an object');
 	if ('include' in document) throw new Error(`${where}: include is not read from a JSON configuration`);
 	const { inputs, ...rest } = document;
-	const config = await decodeConfigFile(jsonBody(rest, where, JSON_BLOCKS['']));
+	const config = await decodeConfigFile(jsonBody(rest, where, JSON_BLOCKS['']), workingDir);
 	const locals = rest.locals;
 	if (isRecord(locals) && Object.keys(locals).length > 0) config.locals = literalJson(locals, where) as Record<string, Plain>;
 	if (inputs !== undefined && inputs !== null) {
