@@ -142,6 +142,20 @@ export interface DependencyRequest {
 /** A value a render cannot resolve: the field that reads it is omitted and reported rather than failing the render. */
 export class UnresolvedRenderValueError extends Error {}
 
+/** A fault in one step of a reference, such as an attribute its value does not have, reported where that step is. */
+class ReferenceStepError extends Error {
+	/**
+	 * Creates the error.
+	 *
+	 * @param message what went wrong.
+	 * @param step the index of the step at fault among the reference's parts, its root being 0.
+	 */
+	constructor(message: string, public readonly step: number) {
+		super(message);
+		this.name = 'ReferenceStepError';
+	}
+}
+
 /**
  * A fault in one expression of a configuration, so it can be reported where that expression is written: a local
  * that does not exist, an attribute a value does not have.
@@ -179,6 +193,69 @@ function nodeRange(node: TNode): Range | undefined {
 		start: { line: node.location.start.line - 1, character: node.location.start.column - 1 },
 		end: { line: node.location.end.line - 1, character: node.location.end.column - 1 }
 	};
+}
+
+/**
+ * The brackets around an index, from the `[` before it to the `]` after it, as Terragrunt places a fault in indexing.
+ *
+ * @param content the file the index is written in.
+ * @param key where the index's expression is, zero-based.
+ * @returns the brackets' range, or undefined when the index has no bracket on either side.
+ */
+function bracketsAround(content: string, key: Range): Range | undefined {
+	const lineStarts = [0];
+	for (let index = content.indexOf('\n'); index !== -1; index = content.indexOf('\n', index + 1)) lineStarts.push(index + 1);
+	const offsetOf = (position: Range['start']) => (lineStarts[position.line] ?? content.length) + position.character;
+	const positionOf = (offset: number) => {
+		let line = lineStarts.length - 1;
+		while (lineStarts[line] > offset) line--;
+		return { line, character: offset - lineStarts[line] };
+	};
+	const open = content.lastIndexOf('[', offsetOf(key.start) - 1);
+	const close = content.indexOf(']', offsetOf(key.end));
+	if (open === -1 || close === -1) return undefined;
+	return { start: positionOf(open), end: positionOf(close + 1) };
+}
+
+/**
+ * The steps of a reference, its root first, each with the node naming it where the parser gives that step its own
+ * place in the file.
+ *
+ * @param node the reference.
+ * @returns the steps.
+ */
+function referenceSteps(node: TNode): { name: string; node?: TNode }[] {
+	const named = (child: TNode): TNode | undefined => child.children?.find(grandchild => grandchild.type === 'reference_identifier');
+	const chainSteps = (chain: TNode | undefined) =>
+		(chain?.children ?? []).map(segment => ({ name: String(segment.value ?? ''), node: segment }));
+	if (node.type === 'dependency_reference') {
+		const dependencyName = node.children?.find(child => child.type === 'dependency_name');
+		return [
+			{ name: 'dependency' },
+			{ name: String(dependencyName?.value ?? ''), node: dependencyName && named(dependencyName) },
+			...chainSteps(node.children?.find(child => child.type === 'access_chain'))
+		];
+	}
+	const steps: { name: string; node?: TNode }[] = [];
+	let hasNamespace = false;
+	for (const child of node.children ?? []) {
+		if (child.type === 'namespace') {
+			steps.push({ name: String(child.value ?? '') });
+			hasNamespace = true;
+		}
+	}
+	if (!hasNamespace && node.value !== undefined && node.value !== null) steps.push({ name: String(node.value) });
+	for (const child of node.children ?? []) {
+		if (
+			child.type === 'dependency_name' || child.type === 'module_name' || child.type === 'terraform_attribute' ||
+			child.type === 'path_attribute' || child.type === 'provider'
+		) {
+			steps.push({ name: String(child.value ?? ''), node: named(child) });
+		} else if (child.type === 'access_chain') {
+			steps.push(...chainSteps(child));
+		}
+	}
+	return steps;
 }
 
 /** The variables a `locals` block can read, as Terragrunt names them. */
@@ -1363,13 +1440,47 @@ export class ConfigEvaluator {
 			if (valueNode) scope.rootAttrs.set(String(assignment.value), valueNode);
 		}
 
+		// Every fault found, so all of them are reported where they are written before the first is fixed. One read by
+		// several expressions is one fault.
+		const faults = new Map<string, LocatedEvaluationError>();
+		const recordFault = (error: LocatedEvaluationError) => {
+			for (const fault of [error, ...error.further]) {
+				const where = `${fault.filePath}:${fault.range.start.line}:${fault.range.start.character}:${fault.message}`;
+				if (!faults.has(where)) faults.set(where, fault);
+			}
+		};
+		/** Throws the first fault, with the rest in `further`, when there is one. */
+		const throwFaults = () => {
+			if (faults.size === 0) return;
+			const [first, ...rest] = faults.values();
+			first.further.splice(0, first.further.length, ...rest);
+			throw first;
+		};
+		/**
+		 * Evaluates an included configuration. Its faults are recorded beside the unit's own, and it is then read without
+		 * its inputs, so its locals stay readable.
+		 *
+		 * @param includedPath the included file.
+		 * @param includedContent its content.
+		 * @returns its evaluation.
+		 */
+		const evaluateIncluded = async (includedPath: string, includedContent: string): Promise<FileResult> => {
+			try {
+				return await this.evaluateFile(includedPath, includedContent, workDir, scope.unitDir ?? dir);
+			} catch (error) {
+				if (!(error instanceof LocatedEvaluationError)) throw error;
+				recordFault(error);
+				return this.evaluateFile(includedPath, includedContent, workDir, scope.unitDir ?? dir, true);
+			}
+		};
+
 		for (const block of blocks) {
 			if (block.value !== 'include') continue;
 			const { name, includePath, expose, mergeStrategy } = await this.readIncludeBlock(block, scope);
 			this.assertTrusted('Included configuration evaluation');
 			await this.assertPathAllowed(includePath, scope.workspaceRoot);
 			const includeContent = await fs.readFile(includePath, 'utf8');
-			const includeResult = await this.evaluateFile(includePath, includeContent, workDir, scope.unitDir ?? dir);
+			const includeResult = await evaluateIncluded(includePath, includeContent);
 			if (blocks.some(block => block.value === 'remote_state') && includeResult.scope.blocks.some(block => block.value === 'remote_state')) {
 				throw new Error(`remote_state is defined in both ${filePath} and included configuration ${includePath}`);
 			}
@@ -1382,27 +1493,13 @@ export class ConfigEvaluator {
 				this.assertTrusted('Autoinclude evaluation');
 				await this.assertPathAllowed(autoPath, scope.workspaceRoot);
 				const autoContent = await fs.readFile(autoPath, 'utf8');
-				scope.autoinclude = await this.evaluateFile(autoPath, autoContent, workDir, scope.unitDir ?? dir);
+				scope.autoinclude = await evaluateIncluded(autoPath, autoContent);
 			}
 		}
 
 		const inputsAssignment = assignments.find(assignment => String(assignment.value) === 'inputs');
 		let ownInputs: Map<string, RuntimeValue<ValueType>> | null = null;
 		const unresolvedInputs = new Map<string, {file: string; reason: string}>();
-		// Every fault found, so all of them are reported where they are written before the first is fixed. One read by
-		// several expressions is one fault.
-		const faults = new Map<string, LocatedEvaluationError>();
-		const recordFault = (error: LocatedEvaluationError) => {
-			const where = `${error.filePath}:${error.range.start.line}:${error.range.start.character}:${error.message}`;
-			if (!faults.has(where)) faults.set(where, error);
-		};
-		/** Throws the first fault, with the rest in `further`, when there is one. */
-		const throwFaults = () => {
-			if (faults.size === 0) return;
-			const [first, ...rest] = faults.values();
-			first.further.push(...rest);
-			throw first;
-		};
 		if (!skipInputs && unit.scope === scope) {
 			// Terragrunt evaluates every local of a unit and of the configurations it includes, whether anything reads it
 			// or not, and fails on a broken one. They are evaluated only once every include is read, as a local may read
@@ -1875,13 +1972,17 @@ export class ConfigEvaluator {
 			const frame = scope.comprehension[index];
 			if (!frame.has(namespace)) continue;
 			const value = frame.get(namespace)!;
-			return parts.length === 1 ? value : this.traverse(value, parts.slice(1), namespace);
+			return parts.length === 1 ? value : this.traverse(value, parts.slice(1), namespace, 1);
 		}
 
 		if (namespace === 'local') {
 			if (parts.length < 2) throw new Error('local reference requires a name');
+			// Terragrunt reports an undefined local read inside a locals block over the whole reference, and one read
+			// anywhere else at its name.
+			const insideLocals = (this.localResolutionPath.getStore() ?? []).length > 0;
+			if (!insideLocals && !scope.locals.has(parts[1])) throw new ReferenceStepError(`Undefined local value "${parts[1]}"`, 1);
 			const value = await this.resolveLocal(scope, parts[1]);
-			return this.traverse(value, parts.slice(2), parts[1]);
+			return this.traverse(value, parts.slice(2), parts[1], 2);
 		}
 
 		if (namespace === 'include') {
@@ -1895,7 +1996,7 @@ export class ConfigEvaluator {
 		if (namespace === 'dependency') {
 			if (parts.length < 2) throw new Error('dependency reference requires a name');
 			const dependency = await this.dependencyValue(parts[1], scope);
-			return this.traverse(dependency, parts.slice(2), parts[1]);
+			return this.traverse(dependency, parts.slice(2), parts[1], 2);
 		}
 
 		throw new Error(`Undefined reference "${parts.join('.')}"`);
@@ -2083,6 +2184,13 @@ export class ConfigEvaluator {
 		return locals;
 	}
 
+	/**
+	 * Resolves the part of an `include.<name>` reference after its name.
+	 *
+	 * @param include the include it names.
+	 * @param parts the steps after the include's name, which are the reference's parts from index 2.
+	 * @returns the value the steps lead to.
+	 */
 	private async resolveIncludePath(include: IncludeRef, parts: string[]): Promise<RuntimeValue<ValueType>> {
 		if (parts.length === 0) throw new Error('include reference requires a path');
 		const head = parts[0];
@@ -2092,16 +2200,17 @@ export class ConfigEvaluator {
 			if (parts.length < 2) {
 				return makeObjectValue(await this.localsMap(result.scope));
 			}
+			if (!result.scope.locals.has(parts[1])) throw new ReferenceStepError(`Undefined local value "${parts[1]}"`, 3);
 			const value = await this.resolveLocal(result.scope, parts[1]);
-			return this.traverse(value, parts.slice(2), parts[1]);
+			return this.traverse(value, parts.slice(2), parts[1], 4);
 		}
 		if (head === 'inputs') {
 			if (!result.inputs) throw new Error(`include "${parts[1]}" has no inputs`);
-			return this.traverse(makeObjectValue(result.inputs), parts.slice(1), 'inputs');
+			return this.traverse(makeObjectValue(result.inputs), parts.slice(1), 'inputs', 3);
 		}
 		if (head === 'terraform') {
 			const value = await this.terraformObject(result.scope);
-			return this.traverse(value, parts.slice(1), 'terraform');
+			return this.traverse(value, parts.slice(1), 'terraform', 3);
 		}
 		const attrNode = result.scope.rootAttrs.get(head);
 		if (attrNode) return this.evalNode(attrNode, result.scope);
@@ -2116,24 +2225,35 @@ export class ConfigEvaluator {
 		return makeObjectValue(map);
 	}
 
-	private traverse(value: RuntimeValue<ValueType>, parts: string[], base: string): RuntimeValue<ValueType> {
+	/**
+	 * Follows the steps of a reference from a value.
+	 *
+	 * @param value the value the steps start from.
+	 * @param parts the steps.
+	 * @param base the name the steps read from, for messages.
+	 * @param firstStep the index of the first step among the reference's parts, its root being 0.
+	 * @returns the value the steps lead to.
+	 * @throws ReferenceStepError naming the step that cannot be followed.
+	 */
+	private traverse(value: RuntimeValue<ValueType>, parts: string[], base: string, firstStep: number): RuntimeValue<ValueType> {
 		let current = unwrapSensitive(value);
-		for (const part of parts) {
+		for (const [offset, part] of parts.entries()) {
+			const step = firstStep + offset;
 			current = selectable(current);
 			if (current.type === 'object' || current.type === 'block') {
 				const map = current.value as Map<string, RuntimeValue<ValueType>>;
 				const next = map.get(part);
-				if (next === undefined) throw new Error(`Missing attribute "${part}" on "${base}"`);
+				if (next === undefined) throw new ReferenceStepError(`Missing attribute "${part}" on "${base}"`, step);
 				current = unwrapSensitive(next);
 			} else if (current.type === 'array') {
 				const items = current.value as RuntimeValue<ValueType>[];
 				const index = Number(part);
 				if (!Number.isInteger(index) || index < 0 || index >= items.length) {
-					throw new Error(`List index ${part} out of range on "${base}"`);
+					throw new ReferenceStepError(`List index ${part} out of range on "${base}"`, step);
 				}
 				current = unwrapSensitive(items[index]);
 			} else {
-				throw new Error(`Cannot access "${part}" on value of type ${current.type}`);
+				throw new ReferenceStepError(`Cannot access "${part}" on value of type ${current.type}`, step);
 			}
 		}
 		return current;
@@ -2371,14 +2491,14 @@ export class ConfigEvaluator {
 			}
 			case 'member_access': {
 				const member = String(node.children?.[1]?.value ?? '');
-				return this.traverse(await this.evalPartial(node.children?.[0], scope), member.split('.'), member);
+				return this.traverse(await this.evalPartial(node.children?.[0], scope), member.split('.'), member, 0);
 			}
 			case 'index_expression': {
 				const [collection, index] = await this.settleOperands([
 					() => this.evalPartial(node.children?.[0], scope),
 					() => this.evalNode(node.children?.[1], scope)
 				]);
-				return this.indexValue(collection, computable(index));
+				return this.atIndex(node, scope, () => this.indexValue(collection, computable(index)));
 			}
 			case 'range_expression': {
 				const [start, end] = (await this.evalOperands([node.children?.[0], node.children?.[1]], scope)).map(computable);
@@ -2405,7 +2525,7 @@ export class ConfigEvaluator {
 			case 'module_reference':
 			case 'dependency_reference':
 			case 'path_reference':
-				return this.resolveReference(this.referenceParts(node), scope);
+				return this.atReferenceStep(node, scope, () => this.resolveReference(referenceSteps(node).map(step => step.name), scope));
 			case 'traversal_reference':
 				return this.resolveReference([String(node.value ?? '')], scope);
 			case 'for_expression': {
@@ -2429,35 +2549,45 @@ export class ConfigEvaluator {
 		}
 	}
 
-	private referenceParts(node: TNode): string[] {
-		if (node.type === 'dependency_reference') {
-			const dependencyName = node.children?.find(child => child.type === 'dependency_name')?.value;
-			const chain = node.children?.find(child => child.type === 'access_chain');
-			return [
-				'dependency',
-				String(dependencyName ?? ''),
-				...(chain?.children ?? []).map(segment => String(segment.value ?? ''))
-			];
+	/**
+	 * Resolves a reference so that a fault in one of its steps is reported where that step is written, from its dot to
+	 * its end, as Terragrunt reports it.
+	 *
+	 * @param node the reference.
+	 * @param scope the scope of the file it is written in.
+	 * @param resolve resolves it.
+	 * @returns its value.
+	 */
+	private async atReferenceStep(node: TNode, scope: Scope, resolve: () => Promise<RuntimeValue<ValueType>>): Promise<RuntimeValue<ValueType>> {
+		try {
+			return await resolve();
+		} catch (error) {
+			if (!(error instanceof ReferenceStepError)) throw error;
+			const stepNode = referenceSteps(node)[error.step]?.node;
+			const range = stepNode ? nodeRange(stepNode) : undefined;
+			if (!range) throw new Error(error.message, { cause: error });
+			const start = { line: range.start.line, character: Math.max(0, range.start.character - 1) };
+			throw new LocatedEvaluationError(error.message, scope.filePath, { start, end: range.end }, { cause: error });
 		}
-		const parts: string[] = [];
-		let hasNamespace = false;
-		for (const child of node.children ?? []) {
-			if (child.type === 'namespace') {
-				parts.push(String(child.value ?? ''));
-				hasNamespace = true;
-			}
+	}
+
+	/**
+	 * Indexes a collection so that a fault is reported over the brackets, from `[` to `]`, as Terragrunt reports it.
+	 *
+	 * @param node the index expression.
+	 * @param scope the scope of the file it is written in.
+	 * @param index indexes the collection.
+	 * @returns the element.
+	 */
+	private atIndex(node: TNode, scope: Scope, index: () => RuntimeValue<ValueType>): RuntimeValue<ValueType> {
+		try {
+			return index();
+		} catch (error) {
+			const key = node.children?.[1] ? nodeRange(node.children[1]) : undefined;
+			const brackets = key ? bracketsAround(scope.content, key) : undefined;
+			if (!(error instanceof Error) || isDefect(error) || error instanceof UnresolvedRenderValueError || !brackets) throw error;
+			throw new LocatedEvaluationError(error.message, scope.filePath, brackets, { cause: error });
 		}
-		if (!hasNamespace && node.value !== undefined && node.value !== null) parts.push(String(node.value));
-		for (const child of node.children ?? []) {
-			if (child.type === 'dependency_name' || child.type === 'module_name' || child.type === 'terraform_attribute' || child.type === 'path_attribute') {
-				parts.push(String(child.value ?? ''));
-			} else if (child.type === 'provider') {
-				parts.push(String(child.value ?? ''));
-			} else if (child.type === 'access_chain') {
-				for (const segment of child.children ?? []) parts.push(String(segment.value ?? ''));
-			}
-		}
-		return parts;
 	}
 
 	private async evalObject(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
