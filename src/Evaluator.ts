@@ -372,6 +372,8 @@ interface FileResult {
 	inputs: Map<string, RuntimeValue<ValueType>> | null;
 	unresolvedInputs: Map<string, {file: string; reason: string}>;
 	hasInputs: boolean;
+	/** Merged input names that only an included configuration sets, not the file itself or its autoinclude. */
+	includedOnlyInputs: Set<string>;
 }
 
 interface Scope {
@@ -919,11 +921,25 @@ export class ConfigEvaluator {
 	 *   needs: they are read whether anything refers to them or not.
 	 */
 	async evaluateRenderedConfig(configPath: string, content: string, workDir: string, withOutputs = false): Promise<TerragruntConfig> {
+		return (await this.renderUnit(configPath, content, workDir, withOutputs)).config;
+	}
+
+	/**
+	 * Renders a configuration as {@link evaluateRenderedConfig} does, and says which of its inputs come only from the
+	 * configurations it includes.
+	 *
+	 * @param configPath the configuration file.
+	 * @param content its content.
+	 * @param workDir the directory the workspace root is found from.
+	 * @param withOutputs whether to read the outputs of each dependency, as {@link evaluateRenderedConfig} takes it.
+	 * @returns the rendered configuration, and the merged input names neither the file nor its autoinclude sets.
+	 */
+	async renderUnit(configPath: string, content: string, workDir: string, withOutputs = false): Promise<{config: TerragruntConfig; includedOnlyInputs: string[]}> {
 		this.assertTrusted('Rendered configuration evaluation');
 		const workspaceRoot = await this.resolveWorkspaceRoot(workDir);
 		this.renderUnresolved.length = 0;
 		const result = await this.evaluateFile(configPath, content, workspaceRoot);
-		return this.readTerragruntConfig(result, withOutputs);
+		return {config: await this.readTerragruntConfig(result, withOutputs), includedOnlyInputs: [...result.includedOnlyInputs]};
 	}
 
 	/**
@@ -1482,6 +1498,7 @@ export class ConfigEvaluator {
 			mergedInputs.delete(key);
 			mergedUnresolved.set(key, issue);
 		}
+		const ownNames = new Set([...mergedInputs.keys(), ...mergedUnresolved.keys()]);
 		for (const name of [...scope.includes.keys()].reverse()) {
 			const include = scope.includes.get(name)!;
 			const includeInputs = include.result.inputs;
@@ -1504,6 +1521,7 @@ export class ConfigEvaluator {
 			}
 		}
 		for (const name of mergedUnresolved.keys()) mergedInputs.delete(name);
+		const includedOnlyInputs = new Set([...mergedInputs.keys(), ...mergedUnresolved.keys()].filter(name => !ownNames.has(name)));
 
 		if (ownInputs === null && mergedInputs.size === 0 && mergedUnresolved.size === 0) mergedInputs = null;
 		if (mergedInputs !== null) checkInputNumbers(mergedInputs);
@@ -1515,7 +1533,8 @@ export class ConfigEvaluator {
 			scope,
 			inputs: mergedInputs,
 			unresolvedInputs: mergedUnresolved,
-			hasInputs: inputsAssignment !== undefined
+			hasInputs: inputsAssignment !== undefined,
+			includedOnlyInputs
 		};
 	}
 
