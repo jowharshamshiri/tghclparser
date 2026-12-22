@@ -972,7 +972,7 @@ function tokenPositions(source: string, tokens: HclToken[]): { starts: Map<numbe
  * @param end where it ends.
  * @returns the name.
  */
-function rangeText(filename: string, start: HclPosition, end: HclPosition): string {
+export function rangeText(filename: string, start: HclPosition, end: HclPosition): string {
 	return start.line === end.line
 		? `${filename}:${start.line},${start.column}-${end.column}`
 		: `${filename}:${start.line},${start.column}-${end.line},${end.column}`;
@@ -986,9 +986,15 @@ function rangeText(filename: string, start: HclPosition, end: HclPosition): stri
  *
  * @param source the source text.
  * @param filename the name of the source, which the few messages that point back at an earlier part of it use.
+ * @param nameRange how those messages name that part, for source that stands for a piece of a file; the file and the
+ *   part's positions in the source when omitted.
  * @returns the problem, or undefined when the source is valid.
  */
-export function findHclSyntaxProblem(source: string, filename = ''): HclSyntaxProblem | undefined {
+export function findHclSyntaxProblem(
+	source: string,
+	filename = '',
+	nameRange = (start: HclPosition, end: HclPosition): string => rangeText(filename, start, end)
+): HclSyntaxProblem | undefined {
 	const tokens = scanHclTokens(source);
 	let found: Problem | undefined;
 	try {
@@ -1010,7 +1016,7 @@ export function findHclSyntaxProblem(source: string, filename = ''): HclSyntaxPr
 	const { starts, ends } = tokenPositions(source, tokens);
 	const detail = typeof found.detail === 'string'
 		? found.detail
-		: found.detail(rangeText(filename, starts.get(found.earlier!.start)!, ends.get(found.earlier!.end)!));
+		: found.detail(nameRange(starts.get(found.earlier!.start)!, ends.get(found.earlier!.end)!));
 	let start = starts.get(found.token.start)!;
 	let end = ends.get(found.token.end)!;
 	if (found.within) {

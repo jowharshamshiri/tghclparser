@@ -397,6 +397,19 @@ export function objectKey(value: Value): string {
 	return String(converted.value.value);
 }
 
+/**
+ * A key of an object in HCL's JSON syntax, which is a template, converted to a string as HCL converts it.
+ *
+ * @throws Error in HCL's words when the key is null or does not convert.
+ */
+export function jsonObjectKey(value: Value): string {
+	const plain = unwrapSensitive(value);
+	if (plain.type === 'null') throw new Error('Cannot use null value as an object key.');
+	const converted = tryConvert(plain, ctyString);
+	if ('error' in converted) throw new Error(`Cannot use this expression as an object key: ${converted.error}.`);
+	return String(converted.value.value);
+}
+
 /** A branch of a conditional once evaluated: its value, or what evaluating it threw. */
 export type ConditionalBranch = { value: Value } | { error: unknown };
 

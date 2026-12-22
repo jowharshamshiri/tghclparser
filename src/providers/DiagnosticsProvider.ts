@@ -4,6 +4,7 @@ import type { Diagnostic } from 'vscode-languageserver';
 import { DiagnosticSeverity } from 'vscode-languageserver';
 import { URI } from 'vscode-uri';
 
+import { CtyNumber } from '../cty-number';
 import { readTypeConstraint, tokenToNode } from '../inline-functions';
 import type { AttributeDefinition, BlockDefinition, FunctionDefinition, Token, ValueType } from '../model';
 import { isMergeCall, mergedObjectLiterals, plainStringMember } from '../model';
@@ -373,6 +374,7 @@ export class DiagnosticsProvider {
 		const actual = this.literalType(token);
 		if (!actual) return;
 		if (!definition.types.includes(actual)) {
+			if (this.converts(token, actual, definition)) return;
 			diagnostics.push(this.diagnostic(
 				token,
 				`Attribute "${definition.name}" expects ${definition.types.join(' or ')}, got ${actual}`
@@ -385,6 +387,19 @@ export class DiagnosticsProvider {
 				`Invalid value for "${definition.name}". Expected one of: ${definition.validation.allowedValues.join(', ')}`
 			));
 		}
+	}
+
+	/**
+	 * Whether Terragrunt takes a literal of another type for an attribute, as go-cty converts it: null for one that may
+	 * be left out, a number or a boolean for a string, and a string that spells a number or a boolean for one.
+	 */
+	private converts(token: Token, actual: ValueType, definition: AttributeDefinition): boolean {
+		if (actual === 'null') return !definition.required;
+		if (actual === 'number' || actual === 'boolean') return definition.types.includes('string');
+		if (actual !== 'string') return false;
+		const text = String(token.value);
+		return (definition.types.includes('boolean') && ['true', 'false', '1', '0'].includes(text))
+			|| (definition.types.includes('number') && CtyNumber.tryParse(text) !== undefined);
 	}
 
 	private literalType(token: Token): ValueType | undefined {

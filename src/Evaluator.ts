@@ -17,6 +17,7 @@ import {
 	forElements,
 	forKey,
 	indexValue,
+	jsonObjectKey,
 	negation,
 	objectKey,
 	operandBool,
@@ -72,7 +73,9 @@ import {
 	missingMetaArgumentMessage,
 	nameSuggestion
 } from './expansion';
+import { isJsonConfig } from './hcl-json';
 import { scanHclTokens } from './hcl-scanner';
+import { assertHclSyntax } from './hcl-syntax';
 import { isDefect } from './unresolved';
 import { isWrittenOut } from './writtenOut';
 import type { Range } from 'vscode-languageserver';
@@ -83,6 +86,10 @@ interface TNode {
 	children?: TNode[];
 	/** Set on inline_param nodes to mark a `...rest` parameter. */
 	variadic?: boolean;
+	/** Set on an expanded block of a JSON configuration: the block in HCL's own syntax, as Terragrunt quotes it. */
+	hclText?: string;
+	/** Set on an object of a JSON configuration, where a key given twice is an error. */
+	uniqueKeys?: boolean;
 	location?: {
 		start: { offset: number; line: number; column: number };
 		end: { offset: number; line: number; column: number };
@@ -1424,6 +1431,9 @@ export class ConfigEvaluator {
 			this.assertTrusted('Included configuration evaluation');
 			await this.assertPathAllowed(includePath, scope.workspaceRoot);
 			const includeContent = await fs.readFile(includePath, 'utf8');
+			// Terragrunt looks for dependency blocks in a file it includes as native syntax, whatever its extension, so it
+			// refuses one written in JSON, unless the include is neither exposed nor merged and the file is never read.
+			if (isJsonConfig(includePath) && (expose || mergeStrategy !== 'no_merge')) assertHclSyntax(includeContent, includePath);
 			const includeResult = await this.evaluateFile(includePath, includeContent, workDir, scope.unitDir ?? dir);
 			if (blocks.some(block => block.value === 'remote_state') && includeResult.scope.blocks.some(block => block.value === 'remote_state')) {
 				throw new Error(`remote_state is defined in both ${filePath} and included configuration ${includePath}`);
@@ -1481,12 +1491,15 @@ export class ConfigEvaluator {
 				// Attribute by attribute, so a fault in one does not hide a fault in the next.
 				const entries = new Map<string, RuntimeValue<ValueType>>();
 				let unresolved: UnresolvedRenderValueError | undefined;
+				const written = new Map<string, TNode>();
+				const readKey = inputNode.uniqueKeys ? jsonObjectKey : objectKey;
 				for (const child of inputNode.children ?? []) {
 					const keyNode = child.children?.find(part => part.type === 'object_key');
 					const keyValue = keyNode ? computable(await this.evalNode(keyNode.children?.[0], scope)) : undefined;
 					const key = keyValue
-						? this.atNode(keyNode?.children?.[0], scope, () => objectKey(keyValue))
+						? this.atNode(keyNode?.children?.[0], scope, () => readKey(keyValue))
 						: String(child.value);
+					if (inputNode.uniqueKeys) this.claimKey(written, key, child.children![0], scope);
 					const valueNode = child.children?.find(part => part.type !== 'attribute_identifier' && part.type !== 'object_key');
 					try {
 						entries.set(key, await this.evalNode(valueNode, scope));
@@ -1519,10 +1532,11 @@ export class ConfigEvaluator {
 					throw error;
 				}
 			}
-			if (value.type !== 'object' && value.type !== 'block') {
+			// Terragrunt reads null inputs as empty ones.
+			if (value.type !== 'object' && value.type !== 'block' && value.type !== 'null') {
 				throw new Error(`inputs in ${filePath} must evaluate to an object`);
 			}
-			ownInputs = new Map(value.value as Map<string, RuntimeValue<ValueType>>);
+			ownInputs = value.type === 'null' ? new Map() : new Map(value.value as Map<string, RuntimeValue<ValueType>>);
 		}
 		throwFaults();
 
@@ -1767,11 +1781,15 @@ export class ConfigEvaluator {
 						key: element.key,
 						body: blockBody(node, where, instanceAddress(path, element.key), writes, element.scope)
 					})),
-					source: async () => ({
-						id: `${file}:${node.location!.start.offset}`,
-						text: scope.content.slice(node.location!.start.offset, node.location!.end.offset),
-						asCty: await this.bodyAsCty(node, scope)
-					})
+					source: async () => {
+						const id = `${file}:${node.location!.start.offset}`;
+						if (node.hclText === undefined) {
+							return { id, text: scope.content.slice(node.location!.start.offset, node.location!.end.offset), asCty: await this.bodyAsCty(node, scope) };
+						}
+						// Terragrunt reads the body of a JSON block back from the HCL it quotes the block as.
+						const quoted = parseHclSyntax(node.hclText, file, 'quoted.hcl') as TNode;
+						return { id, text: node.hclText, asCty: await this.bodyAsCty(quoted.children![0], { ...scope, content: node.hclText }) };
+					}
 				};
 			}
 			return configBlock;
@@ -2791,19 +2809,20 @@ export class ConfigEvaluator {
 	}
 
 	private async evalObject(node: TNode, scope: Scope): Promise<RuntimeValue<ValueType>> {
-		type Entry = { key: string; value: RuntimeValue<ValueType>; inherited: boolean };
+		type Entry = { key: string; value: RuntimeValue<ValueType>; inherited: boolean; keyNode?: TNode };
+		const readKey = node.uniqueKeys ? jsonObjectKey : objectKey;
 		const members = await this.settleOperands((node.children ?? []).flatMap((child): (() => Promise<Entry[]>)[] => {
 			if (child.type === 'attribute') {
 				return [async () => {
 					const keyNode = child.children?.find(c => c.type === 'object_key');
 					const valueNode = child.children?.find(c => c.type !== 'attribute_identifier' && c.type !== 'object_key');
-					if (!keyNode) return [{ key: String(child.value), value: await this.evalElement(valueNode, scope), inherited: false }];
+					if (!keyNode) return [{ key: String(child.value), value: await this.evalElement(valueNode, scope), inherited: false, keyNode: child.children?.[0] }];
 					const [key, value] = await this.settleOperands([
 						() => this.evalNode(keyNode.children?.[0], scope),
 						() => this.evalElement(valueNode, scope)
 					]);
 					const keyValue = computable(key);
-					return [{ key: this.atNode(keyNode.children?.[0], scope, () => objectKey(keyValue)), value, inherited: false }];
+					return [{ key: this.atNode(keyNode.children?.[0], scope, () => readKey(keyValue)), value, inherited: false, keyNode }];
 				}];
 			}
 			if (child.type === 'inheritance') {
@@ -2816,10 +2835,31 @@ export class ConfigEvaluator {
 			return [];
 		}));
 		const map = new Map<string, RuntimeValue<ValueType>>();
-		for (const { key, value, inherited } of members.flat()) {
+		const written = new Map<string, TNode>();
+		for (const { key, value, inherited, keyNode } of members.flat()) {
+			if (node.uniqueKeys && keyNode) this.claimKey(written, key, keyNode, scope);
 			if (!inherited || !map.has(key)) map.set(key, value);
 		}
 		return makeObjectValue(map);
+	}
+
+	/**
+	 * Records where a key of an object in a JSON configuration is written.
+	 *
+	 * @param written the keys recorded so far, each with its node.
+	 * @param key the key.
+	 * @param keyNode the key as it is written.
+	 * @param scope the scope of the file it is written in.
+	 * @throws LocatedEvaluationError in HCL's words when the object has the key already, as two templates may give one.
+	 */
+	private claimKey(written: Map<string, TNode>, key: string, keyNode: TNode, scope: Scope): void {
+		const earlier = written.get(key);
+		this.atNode(keyNode, scope, () => {
+			if (!earlier) return;
+			const at = hclRange(scope.filePath, scope.content, earlier.location!.start.offset, earlier.location!.end.offset);
+			throw new Error(`An attribute named ${JSON.stringify(key)} was already defined at ${at}.`);
+		});
+		written.set(key, keyNode);
 	}
 
 	/**

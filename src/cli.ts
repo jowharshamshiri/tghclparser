@@ -29,7 +29,7 @@ import { filterFiles, FilterSyntaxError, parseFilter, parseFilterQueries, pathGl
 import type { Filter } from './terragrunt-filter';
 import { unifiedDiff } from './unified-diff';
 import { createRegistryResolver } from './registry';
-import { decodeJsonConfig, DependencyDirNotFoundError, isDirectory, terragruntConfigAsCty } from './terragrunt-config';
+import { DependencyDirNotFoundError, isDirectory, terragruntConfigAsCty } from './terragrunt-config';
 import type { ErrorHook, Hook, TerragruntConfig } from './terragrunt-config';
 import { terragruntConfigAsHcl } from './terragrunt-config-hcl';
 import { RemoteModuleStore } from './remote-modules';
@@ -124,15 +124,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === 'object' && !Array.isArray(value) && !(value instanceof CtyNumber);
 }
 
+/** Checks what a stack or values file written in JSON holds; a unit's configuration is read and evaluated instead. */
 function validateJSONShape(value: unknown, fileName: string): void {
 	if (!isRecord(value)) {
 		throw new Error('JSON configuration must be an object');
 	}
 	if (fileName === 'terragrunt.values.hcl.json') return;
-	const stack = fileName === 'terragrunt.stack.hcl.json';
-	const allowed = stack
-		? new Set(['unit', 'stack', 'include', 'locals', 'feature', 'exclude', 'errors', 'autoinclude'])
-		: new Set(['inputs', 'terraform', 'remote_state', 'generate', 'locals', 'dependency', 'dependencies', 'include', 'catalog', 'engine', 'feature', 'exclude', 'errors', 'download_dir', 'prevent_destroy', 'iam_role', 'iam_assume_role_duration', 'iam_assume_role_session_name', 'iam_web_identity_token', 'terraform_binary', 'terraform_version_constraint', 'terragrunt_version_constraint']);
+	const allowed = new Set(['unit', 'stack', 'include', 'locals', 'feature', 'exclude', 'errors', 'autoinclude']);
 	for (const key of Object.keys(value)) {
 		if (!allowed.has(key)) throw new Error(`Unsupported JSON configuration attribute "${key}"`);
 	}
@@ -2129,13 +2127,6 @@ async function renderConfig(argv: string[]): Promise<number> {
 	const relative = path.relative(root, realConfig);
 	if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) throw new Error(`Render configuration is outside the working directory: ${configPath}`);
 	const content = await fs.readFile(realConfig, 'utf8');
-	if (realConfig.endsWith('.json')) {
-		const parsed: unknown = parseJsonDocument(content);
-		validateJSONShape(parsed, path.basename(realConfig));
-		const config = await decodeJsonConfig(parsed, realConfig, path.dirname(realConfig));
-		process.stdout.write(json ? `${renderedJson(terragruntConfigAsCty(config))}\n` : terragruntConfigAsHcl(config));
-		return 0;
-	}
 	// The arguments that are not flags go to OpenTofu, flags with one dash, and so does -no-color when colour is turned
 	// off and they do not hold it already; get_terraform_cli_args() sees them in the order Terragrunt gives them.
 	const cliArgs = ['render', ...positional.map(singleDashFlag)];
@@ -2969,20 +2960,13 @@ async function executeTerraformCommand(argv: string[]): Promise<number> {
 	for (const configFile of selected) {
 		const unitDir = path.dirname(configFile);
 		const content = await fs.readFile(configFile, 'utf8');
-		let rendered: TerragruntConfig;
-		if (configFile.endsWith('.json')) {
-			const parsed: unknown = parseJsonDocument(content);
-			validateJSONShape(parsed, path.basename(configFile));
-			rendered = await decodeJsonConfig(parsed, configFile, unitDir);
-		} else {
 		await materializeGeneratedFiles(configFile, content, executionWorkingDir, options.tfPath, options.command);
-			const evaluator = evaluatorFor({
-				terraformCommand: options.command,
-				terraformCliArgs: options.args,
-				tfPath: options.tfPath,
-			});
-			rendered = await evaluator.evaluateRenderedConfig(configFile, content, executionWorkingDir);
-		}
+		const evaluator = evaluatorFor({
+			terraformCommand: options.command,
+			terraformCliArgs: options.args,
+			tfPath: options.tfPath,
+		});
+		const rendered = await evaluator.evaluateRenderedConfig(configFile, content, executionWorkingDir);
 		await runHooks(rendered, 'before_hook', options.command, unitDir, executionWorkingDir);
 		const result = spawnSync(executable, [options.command, ...options.args], {
 			cwd: unitDir,
@@ -3127,7 +3111,7 @@ async function validateFile(
 	readEncryptedSops: boolean
 ): Promise<DiagnosticOutput[]> {
 	const content = await fs.readFile(filePath, 'utf8');
-	if (filePath.endsWith('.json')) {
+	if (['terragrunt.stack.hcl.json', 'terragrunt.values.hcl.json'].includes(path.basename(filePath))) {
 		try { validateJSONShape(JSON.parse(content), path.basename(filePath)); return []; }
 		catch (error) {
 			return [{
@@ -3274,10 +3258,6 @@ async function dependencyOrderedFiles(files: string[]): Promise<string[]> {
 	for (const file of files) byDirectory.set(path.dirname(await fs.realpath(file)), file);
 	const dependencies = new Map<string, string[]>();
 	for (const file of files) {
-		if (file.endsWith('.json')) {
-			dependencies.set(file, []);
-			continue;
-		}
 		const content = await fs.readFile(file, 'utf8');
 		const ast: any = parseHclSyntax(content, file, file);
 		const refs: string[] = [];

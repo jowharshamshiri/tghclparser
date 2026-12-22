@@ -9,7 +9,7 @@
 
 import { CtyNumber } from './cty-number';
 import { compareStrings, friendlyTypeName, makeNumberValue, makeObjectValue, makeStringValue, unwrapSensitive, valueType } from './functions/utils';
-import { graphemeCount } from './grapheme-clusters';
+import { graphemeCount, jsonColumn } from './grapheme-clusters';
 import type { RuntimeValue, ValueType } from './model';
 
 /** The block that declares a block's iteration. */
@@ -46,7 +46,8 @@ export interface ExpansionElement {
 
 /**
  * Where something is written, as HCL's `hcl.Range` prints it: `file:line,column-column` on one line, or
- * `file:line,column-line,column` across lines, columns counted in grapheme clusters from 1.
+ * `file:line,column-line,column` across lines, columns counted in grapheme clusters from 1, or in a JSON file as HCL's
+ * JSON scanner counts them.
  *
  * @param filePath the file, as Terragrunt names it.
  * @param content the file's text.
@@ -58,7 +59,8 @@ export function hclRange(filePath: string, content: string, start: number, end: 
 		const lineStart = content.lastIndexOf('\n', offset - 1) + 1;
 		let line = 1;
 		for (let index = content.indexOf('\n'); index !== -1 && index < lineStart; index = content.indexOf('\n', index + 1)) line++;
-		return { line, column: graphemeCount(content.slice(lineStart, offset)) + 1 };
+		const before = content.slice(lineStart, offset);
+		return { line, column: filePath.endsWith('.json') ? jsonColumn(before) : graphemeCount(before) + 1 };
 	};
 	const from = position(start);
 	const to = position(end);

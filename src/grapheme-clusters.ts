@@ -140,6 +140,22 @@ export function graphemeCount(text: string): number {
 }
 
 /**
+ * The column HCL's JSON scanner gives a place in a line: grapheme clusters counted from one, a tab as two and a
+ * carriage return as none. A tab is written only between values, as a JSON string may not hold one.
+ *
+ * @param line the line's text up to the place.
+ * @returns the column.
+ */
+export function jsonColumn(line: string): number {
+	let column = 1;
+	for (const run of line.split(/([\t\r]+)/)) {
+		if (/^[\t\r]/.test(run)) column += 2 * run.replaceAll('\r', '').length;
+		else column += graphemeCount(run);
+	}
+	return column;
+}
+
+/**
  * Splits text into its grapheme clusters.
  *
  * @param text the text.
