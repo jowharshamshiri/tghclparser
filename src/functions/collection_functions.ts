@@ -34,6 +34,7 @@ import {
 	makeSetValue,
 	makeStringValue,
 	unwrapSensitive,
+	valueKind,
 	valueType
 } from './utils';
 
@@ -276,10 +277,9 @@ export const collectionFunctions = {
 
 	// OpenTofu's length: a string's grapheme clusters, or a collection's or structure's elements.
 	length: async (args: Value[]) => {
-		const type = valueType(args[0]);
 		const sensitive = isSensitive(args[0]);
 		const plain = unwrapSensitive(args[0]);
-		switch (type.kind) {
+		switch (valueKind(plain)) {
 			case 'string':
 				return marked(makeNumberValue(CtyNumber.fromInt64(graphemeCount(String(plain.value)))), sensitive);
 			case 'list':
@@ -297,15 +297,15 @@ export const collectionFunctions = {
 	// OpenTofu's lookup: an object's attribute or a map's element, else the default, converted to a map's element type.
 	lookup: async (args: Value[]) => {
 		if (args.length > 3) throw new Error(`lookup() takes two or three arguments, got ${args.length}`);
-		const type = valueType(args[0]);
 		const sensitive = isSensitive(args[0]) || isSensitive(args[1]);
 		const key = String(unwrapSensitive(args[1]).value);
 		const found = entriesOf(args[0]).get(key);
-		if (type.kind === 'object') {
+		if (valueKind(args[0]) === 'object') {
 			if (found !== undefined) return marked(found, sensitive);
 			if (args.length === 3) return marked(args[2], sensitive);
 			throw argumentError({ name: 'inputMap' }, `the given object has no attribute ${goQuoted(key)}`);
 		}
+		const type = valueType(args[0]);
 		if (type.kind !== 'map') throw argumentError({ name: 'inputMap' }, 'lookup() requires a map as the first argument');
 		let fallback: Value | undefined;
 		if (args.length === 3) {

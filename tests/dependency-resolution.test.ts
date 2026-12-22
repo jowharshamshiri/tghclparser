@@ -96,6 +96,24 @@ describe('dependency resolution', () => {
 		assert.equal(result.unresolved, true, result.error);
 	});
 
+	it('reports an element with no outputs yet as unresolved however it is selected, and gives the one beside it', async () => {
+		const evaluated = async (expression: string) => {
+			await write('app/terragrunt.hcl', ['dependency "vpc" {', '  config_path = "../vpc"', '}', '', `inputs = { x = nonsensitive(${expression}) }`]);
+			return evaluate(recording().evaluator);
+		};
+		for (const expression of [
+			'[dependency.vpc.outputs.id, sensitive("b")][sensitive(0)]',
+			'[{ a = dependency.vpc.outputs.id }, { a = sensitive("b") }][0].a',
+			'sensitive([{ a = "b" }, dependency.vpc.outputs.id][*].a)'
+		]) {
+			const result = await evaluated(expression);
+			assert.equal(result.unresolved, true, `${expression}: ${result.error}`);
+		}
+		const known = await evaluated('[dependency.vpc.outputs.id, "b"][sensitive(1)]');
+		assert.equal(known.error, undefined);
+		assert.deepEqual(plainValue(known.inputs!), { x: 'b' });
+	});
+
 	it('does not evaluate the branch a condition with no outputs yet would choose', async () => {
 		await write('app/terragrunt.hcl', ['dependency "vpc" {', '  config_path = "../vpc"', '}', '', 'inputs = { x = dependency.vpc.outputs.id == "" ? local.nope : "ok" }']);
 		const result = await evaluate(recording().evaluator);

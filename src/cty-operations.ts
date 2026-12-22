@@ -10,6 +10,7 @@ import {
 	makeSensitiveValue,
 	makeStringValue,
 	unwrapSensitive,
+	valueKind,
 	valueType
 } from './functions/utils';
 import type { RuntimeValue, ValueType } from './model';
@@ -218,8 +219,7 @@ export function indexValue(collection: Value, key: Value): Value {
 	const index = unwrapSensitive(key);
 	if (base.type === 'null') throw new Error('This value is null, so it does not have any indices.');
 	if (index.type === 'null') throw new Error("Can't use a null value as an indexing key.");
-	const type = valueType(base);
-	switch (type.kind) {
+	switch (valueKind(base)) {
 		case 'list':
 		case 'tuple': {
 			const converted = tryConvert(index, ctyNumber);
@@ -280,13 +280,14 @@ function sequenceMiss(number: CtyNumber, length: number): string {
 export function attributeValue(value: Value, name: string): Value {
 	const base = unwrapSensitive(value);
 	if (base.type === 'null') throw new Error('This value is null, so it does not have any attributes.');
+	// An object's type is that of all it holds, which one attribute's value does not need.
+	if (valueKind(base) === 'object') {
+		const attribute = (base.value as Map<string, Value>).get(name.normalize('NFC'));
+		if (attribute === undefined) throw new Error(`This object does not have an attribute named "${name}".`);
+		return marked(attribute, [value]);
+	}
 	const type = valueType(base);
 	switch (type.kind) {
-		case 'object': {
-			const attribute = (base.value as Map<string, Value>).get(name.normalize('NFC'));
-			if (attribute === undefined) throw new Error(`This object does not have an attribute named "${name}".`);
-			return marked(attribute, [value]);
-		}
 		case 'map': {
 			const element = (base.value as Map<string, Value>).get(name.normalize('NFC'));
 			if (element === undefined) throw new Error(`This map does not have an element with the key "${name}".`);

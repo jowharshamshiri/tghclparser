@@ -437,6 +437,17 @@ describe('semantic configuration evaluation', () => {
 			assert.deepEqual(await raw('"a${sensitive("b")}"'), makeSensitiveValue(makeStringValue('ab')));
 			assert.deepEqual(await raw('"%{ for x in ["a"] }${sensitive(x)}%{ endfor }"'), makeSensitiveValue(makeStringValue('a')));
 		});
+
+		it('keeps what is selected from a sensitive value sensitive', async () => {
+			const raw = async (expression: string) => {
+				const result = await evaluate(`locals {\n  s = sensitive([{ a = "b" }])\n}\ninputs = {\n  x = ${expression}\n}\n`);
+				assert.equal(result.error, undefined, expression);
+				return (result.inputs!.value as Map<string, RuntimeValue<ValueType>>).get('x');
+			};
+			assert.deepEqual(await raw('local.s[0].a'), makeSensitiveValue(makeStringValue('b')));
+			assert.deepEqual(await raw('local.s.0.a'), makeSensitiveValue(makeStringValue('b')));
+			assert.deepEqual(await raw('local.s[*].a'), makeSensitiveValue(makeArrayValue([makeStringValue('b')])));
+		});
 	});
 
 	describe('substr', () => {
@@ -1943,7 +1954,7 @@ describe('semantic configuration evaluation', () => {
 
 				const missing = await evaluateWithoutKey(root, [`locals { secrets = ${secrets} }`, `inputs = { missing = ${read}.rules.nope }`].join('\n'));
 				assert.equal(missing.unresolved, undefined, missing.error);
-				assert.match(missing.error ?? '', /Missing attribute "nope"/);
+				assert.match(missing.error ?? '', /This object does not have an attribute named "nope"\./);
 			} finally {
 				await fs.rm(root, { recursive: true, force: true });
 			}

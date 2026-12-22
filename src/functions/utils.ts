@@ -74,12 +74,14 @@ export function makeListValue(element: CtyType, values: RuntimeValue<ValueType>[
 export function makeSetValue(element: CtyType, values: RuntimeValue<ValueType>[]): RuntimeValue<'array'> {
     checkElements('set', element, values);
     // go-cty looks for an equal element only among those of the same hash, so 0 and -0, which hash apart, are both kept.
-    const distinct: RuntimeValue<ValueType>[] = [];
+    const buckets = new Map<number, RuntimeValue<ValueType>[]>();
     for (const value of values) {
-        const bucket = setBucket(value);
-        if (!distinct.some(existing => setBucket(existing) === bucket && ctyEquals(existing, value))) distinct.push(value);
+        const hash = setBucket(value);
+        const bucket = buckets.get(hash);
+        if (bucket === undefined) buckets.set(hash, [value]);
+        else if (!bucket.some(existing => ctyEquals(existing, value))) bucket.push(value);
     }
-    return { type: 'array', value: setOrder(distinct), ctyType: setOf(element) };
+    return { type: 'array', value: setOrder(buckets), ctyType: setOf(element) };
 }
 
 /**
@@ -131,6 +133,22 @@ export function valueType(value: RuntimeValue<ValueType>): CtyType {
 }
 
 /**
+ * The kind of a value's go-cty type, without the types of what it holds, which {@link valueType} visits every element
+ * of a tuple or object to give.
+ *
+ * @param value the value.
+ * @returns the kind.
+ * @throws TypeError as valueType does.
+ */
+export function valueKind(value: RuntimeValue<ValueType>): CtyType['kind'] {
+    const plain = unwrapSensitive(value);
+    if (plain.ctyType) return plain.ctyType.kind;
+    if (plain.type === 'array') return 'tuple';
+    if (plain.type === 'object' || plain.type === 'block') return 'object';
+    return valueType(plain).kind;
+}
+
+/**
  * The bytes go-cty hashes a value by to place it in a set, and orders a set of other than primitives by: a number
  * as big.Float's String writes it, a string quoted as Go quotes it, and collections and structures by their elements.
  */
@@ -148,8 +166,7 @@ function setHashBytes(value: RuntimeValue<ValueType>): string {
         default:
             break;
     }
-    const type = valueType(plain);
-    switch (type.kind) {
+    switch (valueKind(plain)) {
         case 'map':
             return `{${[...(plain.value as Map<string, RuntimeValue<ValueType>>)].map(([key, entry]) => `${goQuoted(key)}:${setHashBytes(entry)};`).join('')}}`;
         case 'list':
@@ -162,7 +179,7 @@ function setHashBytes(value: RuntimeValue<ValueType>): string {
             return `<${[...map.keys()].sort(compareStrings).map(name => `${setHashBytes(map.get(name)!)};`).join('')}>`;
         }
         default:
-            throw new TypeError(`a value of type ${friendlyName(type)} has no set hash`);
+            throw new TypeError(`a value of type ${friendlyTypeName(plain)} has no set hash`);
     }
 }
 
@@ -180,19 +197,17 @@ function setLess(left: RuntimeValue<ValueType>, right: RuntimeValue<ValueType>):
     return Buffer.compare(Buffer.from(setHashBytes(a)), Buffer.from(setHashBytes(b))) < 0;
 }
 
-/**
- * A set's distinct elements in the order go-cty's Set.Values gives them: by the bucket each hashes to (the CRC-32 of
- * its set hash bytes), then stably by {@link setLess}.
- */
 /** The bucket go-cty's set puts a value in: the CRC-32 of its set hash bytes. */
 function setBucket(value: RuntimeValue<ValueType>): number {
     return crc32(Buffer.from(setHashBytes(value)));
 }
 
-function setOrder(values: RuntimeValue<ValueType>[]): RuntimeValue<ValueType>[] {
-    const buckets = values.map(value => ({ value, bucket: setBucket(value) }));
-    buckets.sort((left, right) => left.bucket - right.bucket);
-    const ordered = buckets.map(entry => entry.value);
+/**
+ * A set's distinct elements, by the bucket each hashes to, in the order go-cty's Set.Values gives them: by bucket,
+ * then stably by {@link setLess}.
+ */
+function setOrder(buckets: Map<number, RuntimeValue<ValueType>[]>): RuntimeValue<ValueType>[] {
+    const ordered = [...buckets].sort(([left], [right]) => left - right).flatMap(([, values]) => values);
     // Array.prototype.sort is stable, as Go's sort.SliceStable is.
     ordered.sort((left, right) => (setLess(left, right) ? -1 : setLess(right, left) ? 1 : 0));
     return ordered;

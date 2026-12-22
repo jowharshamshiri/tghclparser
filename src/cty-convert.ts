@@ -76,6 +76,8 @@ export const getConversionUnsafe = (from: CtyType, to: CtyType): Conversion | un
  *   the conversion's own words when the value does not.
  */
 export function convert(value: Value, want: CtyType): Value {
+	// Every value meets the dynamic pseudo-type as it is, whatever its type.
+	if (want.kind === 'dynamic') return value;
 	const type = valueType(value);
 	if (typeEquals(type, want)) return value;
 	const conversion = getConversionUnsafe(type, want);

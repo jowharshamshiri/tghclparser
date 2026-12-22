@@ -6,7 +6,11 @@ import path from 'node:path';
 
 import { stackGenerate } from '../src/cli';
 import { CtyNumber } from '../src/cty-number';
+import { attributeValue, indexValue } from '../src/cty-operations';
+import { ctyString } from '../src/cty-types';
 import { ConfigEvaluator } from '../src/Evaluator';
+import { makeArrayValue, makeNumberValue, makeObjectValue, makeSetValue, makeStringValue } from '../src/functions/utils';
+import type { RuntimeValue, ValueType } from '../src/model';
 import { plainValue } from './plain-values';
 
 function evaluator(): ConfigEvaluator {
@@ -128,6 +132,48 @@ describe('a for expression over thousands of items', function () {
 		assert.equal(inputs.joined, expected);
 		assert.equal(inputs.length, expected.length);
 		assert.ok(elapsed < 1000, `evaluated in ${elapsed.toFixed(0)} ms`);
+	});
+
+	/** The CPU time a synchronous run takes, the least of three, in microseconds: a busy machine does not add to it. */
+	const cpuTime = (run: () => void): number => Math.min(...Array.from({ length: 3 }, () => {
+		const started = process.cpuUsage();
+		run();
+		const { user, system } = process.cpuUsage(started);
+		return user + system;
+	}));
+
+	it('selects from a collection at a cost that does not grow with what else it holds', () => {
+		const object = (size: number) => makeObjectValue(new Map(Array.from({ length: size }, (_, i) =>
+			[`k${i}`, makeObjectValue(new Map([['name', makeStringValue(`v${i}`)]]))])));
+		const tuple = (size: number) => makeArrayValue(Array.from({ length: size }, (_, i) => makeStringValue(`v${i}`)));
+		const selections: Record<string, [(size: number) => RuntimeValue<ValueType>, (value: RuntimeValue<ValueType>) => unknown]> = {
+			attribute: [object, value => attributeValue(value, 'k1')],
+			key: [object, value => indexValue(value, makeStringValue('k1'))],
+			position: [tuple, value => indexValue(value, makeNumberValue(CtyNumber.fromInt64(1)))]
+		};
+		for (const [name, [make, select]] of Object.entries(selections)) {
+			const cost = (size: number): number => {
+				const value = make(size);
+				return cpuTime(() => {
+					for (let index = 0; index < 5000; index++) select(value);
+				});
+			};
+			cost(10);
+			const small = cost(10);
+			const large = cost(5000);
+			assert.ok(large < 10 * small + 20000, `${name}: ${small} µs from 10 elements, ${large} µs from 5000`);
+		}
+	});
+
+	it('makes a set at a cost that grows with its elements, not with their square', () => {
+		const cost = (size: number): number => {
+			const elements = Array.from({ length: size }, (_, i) => makeStringValue(`v${i}`));
+			return cpuTime(() => assert.equal((makeSetValue(ctyString, elements).value).length, size));
+		};
+		cost(1000);
+		const small = cost(1000);
+		const large = cost(8000);
+		assert.ok(large < 24 * small + 20000, `${small} µs for 1000 elements, ${large} µs for 8000`);
 	});
 
 	it('writes each of its numbers read at 512 bits as text in microseconds', () => {
